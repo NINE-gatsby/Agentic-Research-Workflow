@@ -1,160 +1,400 @@
-# DeepResearch-Agent
+# Agentic Research Workflow
 
-基于 DAG 工作流与 Red-Blue 对抗修复的多智能体研究报告生成系统。这个项目是一个面试可展示版原型，重点展示 Agent 工程闭环，而不是论文级检索系统复刻。
+> 面向复杂研究任务的多 Agent 工作流系统。  
+> 本项目将一次性大模型生成过程拆解为「任务规划 → DAG 并发执行 → 共享记忆 → 报告生成 → 对抗式修复 → 自动评估」的完整 Agent 工程闭环。
 
-## 核心亮点
+---
 
-- Planner Agent 将复杂研究问题拆解为 4 到 6 个子任务，并生成 DAG 依赖关系。
-- DAGScheduler 基于 `asyncio` + `Semaphore` 并发执行任务，支持 timeout、retry 和 degraded fallback。
-- Researcher Agent 读取本地知识库和 SQLite 共享记忆，输出结构化研究结果。
-- Synthesizer Agent 合成 Markdown 初版报告。
-- Red Agent 从事实性、逻辑一致性、引用质量等维度审查报告。
-- Blue Agent 根据 high severity issues 执行 ADD / DELETE / MODIFY / VERIFY 修复，最多 2 轮。
-- Evaluator Agent 输出 factuality、completeness、logic、citation_quality、readability 五维评分。
-- Mock 模式无需 API Key，适合稳定演示。
+## 1. 项目简介
 
-## 系统架构
+Agentic Research Workflow 是一个面向复杂研究问题的多智能体研究报告生成系统。用户输入一个复杂问题后，系统会自动拆解为多个子任务，并按照任务依赖关系进行并发执行；每个子任务由 Researcher Agent 生成结构化结果并写入共享记忆，随后由 Synthesizer Agent 汇总为 Markdown 报告；最后通过 Critic-Refiner 机制进行质量审查与修复，并由 Evaluator Agent 给出自动评分。
+
+本项目定位为 **Agent 开发岗 / 大模型应用开发岗的面试展示型原型项目**，重点展示多 Agent 工作流编排、DAG 调度、状态管理、共享记忆、结构化输出解析、报告修复和自动评估等工程能力。
+
+---
+
+## 2. 核心特性
+
+- **多 Agent 工作流**：包含 Planner、Researcher、Synthesizer、Critic、Refiner、Evaluator 等角色。
+- **DAG 任务调度**：基于 `depends_on` 表达任务依赖，按依赖关系执行可运行任务。
+- **异步并发执行**：基于 `asyncio + Semaphore` 控制并发，避免无限并发导致 API 限流或成本失控。
+- **9 状态任务生命周期**：支持 `PENDING / READY / RUNNING / SUCCESS / FAILED / TIMEOUT / RETRYING / DEGRADED / CANCELLED`。
+- **失败恢复机制**：支持 `timeout`、`retry`、`degraded fallback`，避免单个子任务失败拖垮全局流程。
+- **共享记忆检索**：基于 SQLite 保存子任务结果，结合 HashingVectorizer / numpy cosine similarity 实现轻量级记忆检索。
+- **上下文压缩**：通过 top-k 过滤、重要句抽取、数字/引用/定义句保留，降低长链路任务上下文冗余。
+- **Critic-Refiner 修复闭环**：Critic 输出结构化 issues，Refiner 执行 `ADD / DELETE / MODIFY / VERIFY` 修复。
+- **JSON fallback 解析**：针对 LLM 输出不稳定问题，支持直接 JSON、Markdown JSON 代码块、混合文本 JSON 片段解析。
+- **自动评估**：结合规则指标与 LLM-as-Judge 五维评分，评估报告质量。
+- **Mock 模式可运行**：无 API Key 也可以完整演示项目流程。
+- **CLI + Streamlit 双入口**：支持命令行运行和可视化页面展示。
+
+---
+
+## 3. 系统架构
 
 ```mermaid
-flowchart LR
-    U["User Question"] --> P["Planner Agent"]
-    P --> DAG["Task DAG"]
-    DAG --> S["DAG Scheduler<br/>asyncio + Semaphore"]
-    S --> R1["Researcher Task 1"]
-    S --> R2["Researcher Task 2"]
-    S --> R3["Researcher Task N"]
-    R1 --> M["SQLite Shared Memory<br/>Hashing/TF-IDF style embedding"]
-    R2 --> M
-    R3 --> M
-    M --> SY["Synthesizer Agent"]
-    R1 --> SY
-    R2 --> SY
-    R3 --> SY
-    SY --> REP["Initial Markdown Report"]
-    REP --> RED["Red Agent Review"]
-    RED --> BLUE["Blue Agent Repair"]
-    BLUE --> RED
-    BLUE --> FINAL["Final Report"]
-    FINAL --> EVAL["Evaluator Agent<br/>LLM-as-Judge + rule metrics"]
+flowchart TB
+    U["用户研究问题"] --> P["Planner Agent<br/>任务拆解"]
+    P --> T["ResearchTask 列表<br/>depends_on DAG"]
+    T --> D["DAGScheduler<br/>asyncio + Semaphore"]
+    D --> S1["StateMachine<br/>9 状态生命周期"]
+    D --> R["Researcher Agent<br/>子任务研究"]
+    R --> M["MemoryStore<br/>SQLite + 轻量 embedding"]
+    M --> C["ContextCompressor<br/>上下文压缩"]
+    R --> O["任务结果"]
+    O --> SYN["Synthesizer Agent<br/>报告合成"]
+    M --> SYN
+    SYN --> IR["初版 Markdown 报告"]
+    IR --> CRI["Critic Agent<br/>质量审查"]
+    CRI --> REF["Refiner Agent<br/>报告修复"]
+    REF --> FR["最终报告"]
+    FR --> EV["Evaluator Agent<br/>五维评分"]
+    FR --> MET["Rule Metrics<br/>规则指标"]
+    EV --> OUT["outputs/reports<br/>outputs/logs"]
+    MET --> OUT
 ```
 
-## 运行方式
+---
+
+## 4. 项目流程
+
+```text
+用户问题
+  ↓
+Planner Agent 拆解 4-6 个子任务
+  ↓
+DAGScheduler 校验任务依赖并调度
+  ↓
+Researcher Agent 并发执行子任务
+  ↓
+MemoryStore 写入共享记忆
+  ↓
+Synthesizer Agent 生成初版报告
+  ↓
+Critic Agent 审查事实性、逻辑性、引用质量、完整性
+  ↓
+Refiner Agent 根据 high severity issues 修复报告
+  ↓
+Evaluator Agent 输出五维评分
+  ↓
+保存 Markdown 报告和 JSON 日志
+```
+
+---
+
+## 5. 技术栈
+
+| 模块 | 技术 |
+|---|---|
+| 语言 | Python |
+| Agent 工作流 | Planner / Researcher / Synthesizer / Critic / Refiner / Evaluator |
+| 异步调度 | asyncio、Semaphore |
+| DAG 校验 | networkx / DFS fallback |
+| 共享记忆 | SQLite |
+| 轻量检索 | scikit-learn HashingVectorizer、numpy cosine similarity |
+| LLM 接入 | OpenAI-compatible API |
+| 模型后端 | mock / OpenAI / DeepSeek |
+| Web UI | Streamlit |
+| 配置管理 | python-dotenv |
+| 测试 | pytest |
+
+---
+
+## 6. 目录结构
+
+```text
+agentic-research-workflow/
+├── app.py                    # Streamlit 可视化入口
+├── main.py                   # CLI 入口与主 pipeline
+├── README.md
+├── requirements.txt
+├── .env.example
+├── .gitignore
+│
+├── agents/                   # 多 Agent 实现
+├── workflow/                 # DAG 调度与状态机
+├── memory/                   # 共享记忆与上下文压缩
+├── llm/                      # LLM 客户端与 JSON 解析
+├── eval/                     # 评估模块
+├── prompts/                  # 各 Agent Prompt
+├── data/                     # 示例知识库与小型 benchmark
+├── docs/                     # 项目文档与面试准备材料
+├── tests/                    # 单元测试
+└── outputs/                  # 运行输出，默认不上传 GitHub
+```
+
+---
+
+## 7. 快速开始
+
+### 7.1 克隆项目
 
 ```bash
-cd C:\Users\HP\Desktop\agent\deepresearch-agent
-
-python -m venv .venv
-.\.venv\Scripts\activate
-
-pip install -r requirements.txt
-python main.py --question "分析多 Agent 系统的技术架构" --provider mock --concurrency 3
-streamlit run app.py
+git clone https://github.com/<username>/Agentic-Research-Workflow.git
+cd agentic-research-workflow
 ```
 
-CLI 运行后会在 `outputs/reports/` 保存 Markdown 报告，在 `outputs/logs/` 保存 JSON 日志。`outputs/` 已被 `.gitignore` 忽略。
+### 7.2 创建虚拟环境
 
-## 环境变量
+Windows PowerShell：
 
-复制 `.env.example` 为 `.env` 后按需填写：
+```powershell
+python -m venv .venv
+.\.venv\Scripts\activate
+```
+
+macOS / Linux：
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+```
+
+### 7.3 安装依赖
+
+```bash
+pip install -r requirements.txt
+```
+
+---
+
+## 8. 环境变量配置
+
+项目提供 `.env.example` 作为配置示例。你可以复制一份为 `.env`。
+
+Windows PowerShell：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+macOS / Linux：
+
+```bash
+cp .env.example .env
+```
+
+Mock 模式不需要 API Key：
 
 ```env
-OPENAI_API_KEY=
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_MODEL=gpt-4o-mini
-
-DEEPSEEK_API_KEY=
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-chat
-
 LLM_PROVIDER=mock
 ```
 
-`--provider mock` 不读取 API Key。`--provider openai` 使用 OpenAI-compatible Chat Completions API；`--provider deepseek` 使用 DeepSeek 的 OpenAI-compatible API。
-
-DeepSeek 示例：
+OpenAI 模式示例：
 
 ```env
-DEEPSEEK_API_KEY=你的 DeepSeek Key
+OPENAI_API_KEY=your_openai_api_key
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
+```
+
+DeepSeek 模式示例：
+
+```env
+DEEPSEEK_API_KEY=your_deepseek_api_key
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-chat
 ```
 
-然后运行：
+> 注意：不要把 `.env` 上传到 GitHub。项目中只应上传 `.env.example`。
+
+---
+
+## 9. 命令行运行
+
+推荐先使用 mock 模式，保证无 API Key 也能完整运行：
 
 ```bash
-python main.py --question "分析多 Agent 系统的技术架构" --provider deepseek --concurrency 2
+python main.py --question "分析多 Agent 系统在企业知识库问答中的技术架构、挑战和发展趋势" --provider mock --concurrency 3
 ```
 
-如果 Streamlit 已经在运行，修改 `.env` 或代码后建议停止服务并重新执行 `streamlit run app.py`。
+运行后会输出：
 
-常见报错：如果页面显示类似 `'\n  "score"'`，说明旧版本 prompt 渲染把 JSON 示例里的花括号误识别成 Python 占位符；当前版本已改为安全渲染，只替换 `{question}`、`{report}` 等明确占位符。
+- Planner 生成的任务列表
+- 每个任务的执行状态
+- Evaluator 综合评分
+- Markdown 报告保存路径
+- JSON 日志保存路径
 
-## Mock 模式说明
-
-Mock 模式不会调用真实 API，所有 Agent 返回确定性结构化内容。它的目标是让项目在没有 Key、没有联网搜索、没有向量数据库的情况下完整跑通，用于面试展示工作流、状态日志和质量修复闭环。
-
-## 项目目录
+输出文件默认保存在：
 
 ```text
-deepresearch-agent/
-├── app.py
-├── main.py
-├── agents/
-├── workflow/
-├── memory/
-├── llm/
-├── eval/
-├── prompts/
-├── data/
-├── outputs/
-└── tests/
+outputs/reports/
+outputs/logs/
 ```
 
-## 核心流程
+---
 
-1. Planner 生成任务 JSON，并通过三层 JSON fallback 解析。
-2. `ResearchTask` 进入状态机，从 PENDING 到 READY、RUNNING、SUCCESS 或 DEGRADED。
-3. DAGScheduler 检查依赖，按 DAG 层级并发执行 READY 任务。
-4. Researcher 读取相关共享记忆和本地知识库，生成结构化结果。
-5. Scheduler 将任务结果写入 SQLite，共享记忆用轻量 HashingVectorizer embedding 做相似度检索。
-6. ContextCompressor 使用 L1 top-k、L2 关键词/句长抽取、L3 数字/引用/定义句保留来压缩上下文。
-7. Synthesizer 合成初版 Markdown 报告。
-8. Red Agent 审查报告；若存在 high severity issue，Blue Agent 最多修复 2 轮。
-9. Evaluator Agent 输出五维评分，`eval.metrics` 输出规则指标。
-
-## Benchmark
+## 10. Streamlit 可视化运行
 
 ```bash
-python -m eval.benchmark --provider mock --concurrency 3
+streamlit run app.py
 ```
 
-Benchmark 会读取 `data/researchbench.jsonl`，批量运行问题并在 `outputs/logs/` 生成 CSV。
+页面支持：
 
-## 测试
+- 输入研究问题
+- 选择 provider：mock / openai / deepseek
+- 设置最大并发数
+- 开启或关闭 Red-Blue 修复
+- 开启或关闭共享记忆
+- 展示 DAG 图
+- 展示任务状态表
+- 展示子任务结果
+- 展示初版报告与最终报告
+- 展示 Critic issues 和 Refiner actions
+- 展示 Evaluator 评分和规则指标
+- 下载 Markdown 报告
+
+---
+
+## 11. 运行测试
 
 ```bash
 pytest
 ```
 
-测试覆盖：
+当前测试覆盖：
 
-- JSON 正常解析、Markdown code block 解析、混乱文本 JSON 提取。
-- 合法和非法任务状态转移。
-- DAG 依赖执行顺序和失败重试逻辑。
+- `test_json_utils.py`：测试三层 JSON fallback。
+- `test_state_machine.py`：测试合法和非法状态转移。
+- `test_scheduler.py`：测试 DAG 执行顺序和失败重试逻辑。
 
-## 面试讲解口径
+---
 
-- **多 Agent 工作流**：Planner、Researcher、Synthesizer、Red、Blue、Evaluator 分工明确，输入输出结构化，方便替换真实模型。
-- **DAG 并发调度**：任务依赖显式建模，独立任务用 `asyncio` 并发执行，`Semaphore` 控制 API 并发上限。
-- **任务状态机**：所有任务状态转移受 `StateMachine` 约束，日志记录 from/to、retry_count 和错误信息。
-- **Red-Blue 对抗修复**：Red 负责找问题，Blue 只根据 issues 修复；如果没有 high severity issue 就停止，避免无意义改写。
-- **SQLite + numpy / TF-IDF 共享记忆**：任务结果写入 SQLite，embedding 以 JSON 字符串保存，用轻量向量相似度检索相关上下文。
-- **LLM-as-Judge 自动评估**：Evaluator 给出五维评分，规则指标提供 key point coverage、citation coverage、hallucination risk 等辅助解释。
+## 12. Benchmark 运行
 
-## 后续可扩展方向
+项目包含一个小型演示 benchmark：
 
-- 接入真实搜索 API 或企业知识库检索器。
-- 增加引用级事实核验和来源去重。
-- 将 SQLite memory 抽象为可插拔后端。
-- 为 Streamlit UI 增加实时日志流和任务耗时统计。
-- 增加人工审批节点，让 Blue Agent 的高风险修改需要人确认。
+```bash
+python -m eval.benchmark --provider mock --concurrency 3
+```
+
+该命令会读取 `data/researchbench.jsonl`，批量运行样例问题，并在 `outputs/logs/` 下生成评估结果。
+
+> 当前 benchmark 是演示级小样本，不是完整学术评测集。
+
+---
+
+## 13. 关键实现说明
+
+### 13.1 DAG 并发调度
+
+项目使用 `depends_on` 表示任务依赖。DAGScheduler 会先校验任务图是否为 DAG，再将依赖已完成的任务转为 READY，最后使用 `asyncio.gather` 并发执行 READY 任务。
+
+为了避免真实模型 API 被无限并发调用，项目使用 `Semaphore` 控制最大并发数。
+
+### 13.2 任务状态机
+
+任务生命周期包含 9 个状态：
+
+```text
+PENDING → READY → RUNNING → SUCCESS
+                         ↘ FAILED / TIMEOUT → RETRYING → READY
+                         ↘ DEGRADED
+```
+
+状态机用于约束任务合法状态转移，避免异步执行过程中出现状态混乱。
+
+### 13.3 共享记忆
+
+MemoryStore 基于 SQLite 保存子任务结果，包括：
+
+- task_id
+- agent_name
+- content
+- embedding
+- source
+- confidence
+- created_at
+
+检索时会对 query 和 memory embedding 计算 cosine similarity，并返回 top-k 相关记忆。
+
+当前实现是轻量级本地记忆检索，不等同于生产级向量数据库。
+
+### 13.4 Critic-Refiner 修复
+
+Critic Agent 会从事实性、逻辑一致性、引用质量、完整性等维度审查报告，并输出结构化 issues。
+
+Refiner Agent 根据 high severity issues 执行修复动作：
+
+```text
+ADD      增加缺失信息
+DELETE   删除错误或无依据内容
+MODIFY   修改不准确表述
+VERIFY   验证事实或引用
+```
+
+项目限制最多 2 轮修复，以降低多轮模型互相改写导致的震荡。
+
+### 13.5 JSON fallback
+
+由于 LLM 输出 JSON 时可能出现 Markdown code block、解释性文本或混合格式，项目实现了三层解析策略：
+
+1. 直接 `json.loads`
+2. 提取 ```json ... ``` 代码块
+3. 从混合文本中提取第一个平衡 JSON 对象或数组
+
+解析失败时返回默认结构，避免主流程崩溃。
+
+### 13.6 自动评估
+
+项目提供两类评估：
+
+1. **EvaluatorAgent 五维评分**
+   - factuality
+   - completeness
+   - logic
+   - citation_quality
+   - readability
+
+2. **规则指标**
+   - key_point_coverage
+   - citation_coverage
+   - hallucination_risk
+   - report_length
+   - issue_count
+
+---
+
+## 14. 项目边界与不足
+
+本项目是面试可展示的 Agent 工程原型，不是生产级 DeepResearch 系统。当前主要边界包括：
+
+- 未接入真实联网搜索。
+- SQLite + HashingVectorizer 是轻量级记忆实现，不是生产级语义向量检索。
+- Critic Agent 和 Evaluator Agent 仍可能存在 LLM 判断偏差。
+- 当前 benchmark 是小型演示集，不是完整学术 benchmark。
+- 引用质量是演示级，未实现严格 URL、页码和事实核验。
+
+---
+
+## 15. 后续优化方向
+
+- 接入真实搜索 API 和网页内容抽取。
+- 接入 FAISS / Chroma / Milvus 等向量数据库。
+- 使用更强的 embedding 模型提升语义检索效果。
+- 增加严格引用追踪和来源核验。
+- 扩展 ResearchBench，加入更多真实研究问题。
+- 支持多模型交叉评审，降低单一 judge 偏差。
+- 增加缓存机制，降低重复调用成本。
+- 增加 Docker 部署和在线 Demo。
+
+---
+
+## 16. 适用场景
+
+本项目适合用于展示：
+
+- Agent 开发实习
+- 大模型应用开发实习
+- RAG / Memory 应用开发
+- AI 工程原型开发
+- 多 Agent 工作流编排
+- LLM 结构化输出与质量评估
+
+---
+
+## 17. License
+
+本项目仅用于个人学习、实习求职和技术展示。
