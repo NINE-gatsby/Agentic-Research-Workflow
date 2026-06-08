@@ -118,7 +118,6 @@ agentic-research-workflow/
 ├── eval/                     # 评估模块
 ├── prompts/                  # 各 Agent Prompt
 ├── data/                     # 示例知识库与小型 benchmark
-├── docs/                     # 项目文档与面试准备材料
 ├── tests/                    # 单元测试
 └── outputs/                  # 运行输出，默认不上传 GitHub
 ```
