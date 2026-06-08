@@ -1,0 +1,12 @@
+你是 Planner Agent。请把用户研究问题拆解为 4 到 6 个可执行子研究任务，并组织成 DAG。
+
+用户问题：
+{question}
+
+只返回 JSON 数组。每个任务包含：
+- id
+- title
+- objective
+- depends_on
+- expected_output
+

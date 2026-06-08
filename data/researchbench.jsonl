@@ -1,0 +1,3 @@
+{"id":"rb_001","question":"分析多 Agent 系统在企业知识库问答中的应用","expected_points":["多 Agent 工作流","共享记忆","评估闭环"]}
+{"id":"rb_002","question":"分析 DAG 工作流在自动研究报告生成中的价值","expected_points":["任务依赖","并发调度","失败重试"]}
+
