@@ -6,6 +6,9 @@ __pycache__/
 outputs/
 *.db
 *.sqlite
+data/qdrant/
+.qdrant/
+cache/
+*.cache
 .DS_Store
 .pytest_cache/
-

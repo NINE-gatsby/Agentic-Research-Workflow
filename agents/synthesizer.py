@@ -6,6 +6,7 @@ from typing import Any
 
 from llm import LLMClient
 from llm.prompt_utils import render_prompt
+from retrieval.citation_formatter import CitationFormatter
 
 
 class SynthesizerAgent:
@@ -23,27 +24,27 @@ class SynthesizerAgent:
         memories: list[dict[str, Any]] | None = None,
     ) -> str:
         findings: list[str] = []
-        evidence_lines: list[str] = []
         memory_count = len(memories or [])
+        used_sources = CitationFormatter.sources_from_task_results(task_results)
         for item in task_results:
             task = item.get("task", {})
             result = item.get("result", {})
-            findings.append(f"- **{task.get('title', '子任务')}**：{result.get('summary', '')}")
+            source_ids = list(result.get("used_source_ids", []))
+            citation = CitationFormatter.inline(source_ids)
+            findings.append(
+                f"- **{task.get('title', '子任务')}**："
+                f"{self._with_citation(str(result.get('summary', '')), citation)}"
+            )
             for point in result.get("key_points", [])[:2]:
-                findings.append(f"  - {point}")
-            for evidence in result.get("evidence", [])[:1]:
-                evidence_lines.append(
-                    f"- {task.get('id', 'task')} / {evidence.get('source', 'local')}: "
-                    f"{evidence.get('quote', '')} (confidence={evidence.get('confidence', 0.7)})"
-                )
+                findings.append(f"  - {self._with_citation(str(point), citation)}")
 
         findings_text = "\n".join(findings)
-        evidence_text = "\n".join(evidence_lines) or "- sample_sources.md: 本地知识库样例。"
+        reference_section = CitationFormatter.format_reference_section(used_sources)
         return f"""# {question}：研究报告
 
 ## 1. 问题背景
 
-该问题涉及多智能体协作、任务拆解、共享记忆、自动评估和报告生成。面试可展示版原型的关键不在于覆盖所有真实世界事实，而在于展示端到端工程闭环：从问题规划到 DAG 执行，再到 Red-Blue 修复与评分。本次运行检索到 {memory_count} 条共享记忆用于辅助合成。
+该问题涉及多智能体协作、任务拆解、共享记忆、自动评估和报告生成。面试可展示版原型的关键不在于覆盖所有真实世界事实，而在于展示端到端工程闭环：从问题规划到 DAG 执行，再到 Red-Blue 修复与评分。本次运行检索到 {memory_count} 条共享记忆用于辅助合成；若启用联网检索，正文中的来源标记会对应末尾的真实来源列表。
 
 ## 2. 核心发现
 
@@ -68,9 +69,7 @@ class SynthesizerAgent:
 
 该原型展示了多 Agent 研究报告生成系统的关键工程能力：任务规划、依赖调度、并发执行、共享记忆、对抗式修复和自动评估。它适合作为 Agent 开发实习面试项目的基础版本。
 
-## 参考依据
-
-{evidence_text}
+{reference_section}
 """
 
     async def run(
@@ -83,10 +82,19 @@ class SynthesizerAgent:
             await asyncio.sleep(0.05)
             return self._mock_report(question, task_results, memories)
 
+        used_sources = CitationFormatter.sources_from_task_results(task_results)
         prompt = render_prompt(
             self._load_prompt(),
             question=question,
             task_results=task_results,
             memories=memories or [],
+            sources=used_sources,
         )
-        return await asyncio.to_thread(self.llm_client.generate, prompt)
+        report = await asyncio.to_thread(self.llm_client.generate, prompt)
+        return CitationFormatter.ensure_reference_section(report, used_sources)
+
+    @staticmethod
+    def _with_citation(text: str, citation: str) -> str:
+        if not citation or "[S" in text:
+            return text.strip()
+        return f"{text.strip()} {citation}".strip()

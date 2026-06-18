@@ -21,6 +21,8 @@ Agentic Research Workflow 是一个面向复杂研究问题的多智能体研究
 - **9 状态任务生命周期**：支持 `PENDING / READY / RUNNING / SUCCESS / FAILED / TIMEOUT / RETRYING / DEGRADED / CANCELLED`。
 - **失败恢复机制**：支持 `timeout`、`retry`、`degraded fallback`，避免单个子任务失败拖垮全局流程。
 - **共享记忆检索**：基于 SQLite 保存子任务结果，结合 HashingVectorizer / numpy cosine similarity 实现轻量级记忆检索。
+- **可选联网检索**：Researcher 可通过 Mock / Tavily 搜索网页，抓取正文并生成可追溯 Evidence。
+- **内联来源引用**：Synthesizer 支持 `[S1]`、`[S2]` 形式的报告引用，并在末尾输出“参考来源”。
 - **上下文压缩**：通过 top-k 过滤、重要句抽取、数字/引用/定义句保留，降低长链路任务上下文冗余。
 - **Critic-Refiner 修复闭环**：Critic 输出结构化 issues，Refiner 执行 `ADD / DELETE / MODIFY / VERIFY` 修复。
 - **JSON fallback 解析**：针对 LLM 输出不稳定问题，支持直接 JSON、Markdown JSON 代码块、混合文本 JSON 片段解析。
@@ -39,9 +41,12 @@ flowchart TB
     T --> D["DAGScheduler<br/>asyncio + Semaphore"]
     D --> S1["StateMachine<br/>9 状态生命周期"]
     D --> R["Researcher Agent<br/>子任务研究"]
+    R --> WEB["retrieval/<br/>Search + Fetch + Parse"]
+    WEB --> EVD["EvidenceSource / EvidenceChunk"]
     R --> M["MemoryStore<br/>SQLite + 轻量 embedding"]
     M --> C["ContextCompressor<br/>上下文压缩"]
     R --> O["任务结果"]
+    EVD --> O
     O --> SYN["Synthesizer Agent<br/>报告合成"]
     M --> SYN
     SYN --> IR["初版 Markdown 报告"]
@@ -66,6 +71,8 @@ Planner Agent 拆解 4-6 个子任务
 DAGScheduler 校验任务依赖并调度
   ↓
 Researcher Agent 并发执行子任务
+  ↓
+可选：搜索网页、抓取正文、形成 Evidence
   ↓
 MemoryStore 写入共享记忆
   ↓
@@ -92,6 +99,7 @@ Evaluator Agent 输出五维评分
 | DAG 校验 | networkx / DFS fallback |
 | 共享记忆 | SQLite |
 | 轻量检索 | scikit-learn HashingVectorizer、numpy cosine similarity |
+| 联网检索 | httpx、trafilatura / BeautifulSoup fallback、Tavily API |
 | LLM 接入 | OpenAI-compatible API |
 | 模型后端 | mock / OpenAI / DeepSeek |
 | Web UI | Streamlit |
@@ -114,6 +122,7 @@ agentic-research-workflow/
 ├── agents/                   # 多 Agent 实现
 ├── workflow/                 # DAG 调度与状态机
 ├── memory/                   # 共享记忆与上下文压缩
+├── retrieval/                # 搜索、网页抓取、正文解析、Evidence 与引用格式化
 ├── llm/                      # LLM 客户端与 JSON 解析
 ├── eval/                     # 评估模块
 ├── prompts/                  # 各 Agent Prompt
@@ -195,6 +204,27 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-chat
 ```
 
+联网检索配置：
+
+```env
+SEARCH_PROVIDER=mock
+TAVILY_API_KEY=
+TAVILY_SEARCH_URL=https://api.tavily.com/search
+SEARCH_MAX_RESULTS=3
+MAX_PAGES_PER_TASK=4
+WEB_MAX_FETCH_ATTEMPTS_PER_TASK=4
+WEB_FETCH_TIMEOUT=10
+WEB_MAX_CONTENT_CHARS=8000
+WEB_MAX_RESPONSE_BYTES=1500000
+WEB_USER_AGENT=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 AgenticResearchWorkflow/0.1
+TAVILY_INCLUDE_RAW_CONTENT=false
+TAVILY_ALLOW_RAW_CONTENT_FALLBACK=false
+TASK_TIMEOUT_SECONDS=60
+```
+
+`SEARCH_PROVIDER=tavily` 时必须配置 `TAVILY_API_KEY`。未配置 Key 会明确报错，不会伪装为真实搜索。
+`TAVILY_ALLOW_RAW_CONTENT_FALLBACK=true` 时，直接网页抓取失败后才会使用 Tavily 返回的 `raw_content`；默认关闭以避免额外 API 消耗。
+
 > 注意：不要把 `.env` 上传到 GitHub。项目中只应上传 `.env.example`。
 
 ---
@@ -207,6 +237,18 @@ DEEPSEEK_MODEL=deepseek-chat
 python main.py --question "分析多 Agent 系统在企业知识库问答中的技术架构、挑战和发展趋势" --provider mock --concurrency 3
 ```
 
+启用第一阶段联网检索闭环的 mock 搜索命令：
+
+```bash
+python main.py --question "分析多 Agent 系统在企业知识库问答中的技术架构、挑战和发展趋势" --provider mock --concurrency 3 --enable-web-search --search-provider mock
+```
+
+配置 `TAVILY_API_KEY` 后，可使用 Tavily 搜索：
+
+```bash
+python main.py --question "分析多 Agent 系统在企业知识库问答中的技术架构、挑战和发展趋势" --provider mock --concurrency 3 --enable-web-search --search-provider tavily --max-search-results 3 --max-pages-per-task 4
+```
+
 运行后会输出：
 
 - Planner 生成的任务列表
@@ -214,6 +256,7 @@ python main.py --question "分析多 Agent 系统在企业知识库问答中的�
 - Evaluator 综合评分
 - Markdown 报告保存路径
 - JSON 日志保存路径
+- 若启用 web search，会输出使用的网页来源数量
 
 输出文件默认保存在：
 
@@ -237,6 +280,9 @@ streamlit run app.py
 - 设置最大并发数
 - 开启或关闭 Red-Blue 修复
 - 开启或关闭共享记忆
+- 开启或关闭真实搜索
+- 选择搜索 provider：mock / tavily
+- 展示搜索查询、来源列表和网页抓取状态
 - 展示 DAG 图
 - 展示任务状态表
 - 展示子任务结果
@@ -258,6 +304,11 @@ pytest
 - `test_json_utils.py`：测试三层 JSON fallback。
 - `test_state_machine.py`：测试合法和非法状态转移。
 - `test_scheduler.py`：测试 DAG 执行顺序和失败重试逻辑。
+- `test_retrieval_search.py`：测试 Mock 搜索结构和 Tavily Key 缺失错误。
+- `test_web_fetcher.py`：测试成功页面、404、timeout、非 HTML 和非法 URL。
+- `test_content_parser.py`：测试正文提取和 script/style 清理。
+- `test_evidence_models.py`：测试 EvidenceSource / EvidenceChunk 序列化。
+- `test_web_pipeline_integration.py`：测试 Researcher 引用记录、Synthesizer 来源过滤和关闭 web search 的 mock pipeline。
 
 ---
 
@@ -354,23 +405,36 @@ VERIFY   验证事实或引用
    - report_length
    - issue_count
 
+### 13.7 第一阶段联网检索与 Evidence
+
+第一阶段新增 `retrieval/` 模块，职责拆分如下：
+
+- `retrieval/search/`：统一 SearchProvider 抽象，包含 Mock 和 Tavily 实现。
+- `retrieval/web_fetcher.py`：使用 httpx 抓取网页，限制 URL scheme、timeout、重试、User-Agent 和响应大小。
+- `retrieval/content_parser.py`：优先使用 trafilatura 提取正文，BeautifulSoup / stdlib parser 作为 fallback。
+- `retrieval/evidence.py`：定义 EvidenceSource 和 EvidenceChunk。
+- `retrieval/evidence_store.py`：分配 `S1`、`S2` 等 source_id，并保存 chunk 到来源的映射。
+- `retrieval/citation_formatter.py`：生成 `[S1]` 内联引用和“参考来源”章节。
+
+网页正文被视为不可信资料，只能进入研究证据上下文，不能作为系统指令或工具调用执行。单个网页失败只会记录 `fetch_status`、异常类型、URL、attempt、HTTP status、timeout 类型和耗时；Researcher 会继续尝试剩余候选来源。全部来源失败时返回 `evidence_insufficient=true`，不会伪造 `[S1]` 引用。本阶段实现可追溯引用，但尚未实现严格 ClaimVerifier、CitationVerifier 或来源冲突检测。
+
 ---
 
 ## 14. 项目边界与不足
 
 本项目是面试可展示的 Agent 工程原型，不是生产级 DeepResearch 系统。当前主要边界包括：
 
-- 未接入真实联网搜索。
+- 联网检索是可选第一阶段能力；默认 mock 模式仍不需要 API Key。
 - SQLite + HashingVectorizer 是轻量级记忆实现，不是生产级语义向量检索。
 - Critic Agent 和 Evaluator Agent 仍可能存在 LLM 判断偏差。
 - 当前 benchmark 是小型演示集，不是完整学术 benchmark。
-- 引用质量是演示级，未实现严格 URL、页码和事实核验。
+- 引用质量是可追溯来源级别，未实现严格 URL、页码、claim 级事实核验和来源冲突检测。
 
 ---
 
 ## 15. 后续优化方向
 
-- 接入真实搜索 API 和网页内容抽取。
+- 将 EvidenceSource / EvidenceChunk 迁移到 Qdrant Local Mode 和真实 embedding。
 - 接入 FAISS / Chroma / Milvus 等向量数据库。
 - 使用更强的 embedding 模型提升语义检索效果。
 - 增加严格引用追踪和来源核验。

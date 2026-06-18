@@ -29,12 +29,14 @@ class RedAgent:
                     "suggestion": "补充边界条件和验证口径，避免读者误以为 mock 结果等价于真实研究结论。",
                 }
             )
-        if "## 参考依据" not in report or "confidence" not in report:
+        has_reference_section = "## 参考依据" in report or "## 参考来源" in report
+        has_traceable_citation = "confidence" in report or "[S" in report
+        if not has_reference_section or not has_traceable_citation:
             issues.append(
                 {
                     "type": "citation",
                     "severity": "medium",
-                    "location": "## 参考依据",
+                    "location": "## 参考来源",
                     "problem": "引用依据不够可追踪，缺少来源或置信度说明。",
                     "suggestion": "为关键结论补充来源标签、置信度或验证状态。",
                 }

@@ -48,6 +48,10 @@ with st.sidebar:
     concurrency = st.slider("最大并发数", min_value=1, max_value=6, value=3)
     enable_red_blue = st.checkbox("启用 Red-Blue 修复", value=True)
     enable_memory = st.checkbox("启用共享记忆", value=True)
+    enable_web_search = st.checkbox("启用真实搜索", value=False)
+    search_provider = st.selectbox("搜索 provider", ["mock", "tavily"], index=0)
+    max_search_results = st.slider("每个查询搜索结果数", min_value=1, max_value=5, value=3)
+    max_pages_per_task = st.slider("每个任务最多抓取网页", min_value=1, max_value=6, value=4)
 
 question = st.text_area(
     "研究问题",
@@ -67,6 +71,10 @@ if run_clicked:
                     concurrency=concurrency,
                     enable_red_blue=enable_red_blue,
                     enable_memory=enable_memory,
+                    enable_web_search=enable_web_search,
+                    search_provider=search_provider,
+                    max_search_results=max_search_results,
+                    max_pages_per_task=max_pages_per_task,
                     save_outputs=True,
                 )
             )
@@ -89,8 +97,8 @@ if result:
         ]
     )
 
-    tab_dag, tab_tasks, tab_reports, tab_review, tab_eval = st.tabs(
-        ["DAG", "任务结果", "报告", "Red-Blue", "评估"]
+    tab_dag, tab_tasks, tab_reports, tab_sources, tab_review, tab_eval = st.tabs(
+        ["DAG", "任务结果", "报告", "搜索与来源", "Red-Blue", "评估"]
     )
 
     with tab_dag:
@@ -114,6 +122,28 @@ if result:
             file_name="deepresearch_report.md",
             mime="text/markdown",
         )
+
+    with tab_sources:
+        st.subheader("搜索查询")
+        queries = result.get("search_queries", [])
+        if queries:
+            st.dataframe(pd.DataFrame({"query": queries}), use_container_width=True, hide_index=True)
+        else:
+            st.info("No web search queries.")
+
+        st.subheader("来源列表")
+        used_sources = result.get("used_sources", [])
+        if used_sources:
+            st.dataframe(pd.DataFrame(used_sources), use_container_width=True, hide_index=True)
+        else:
+            st.info("No cited web sources.")
+
+        st.subheader("网页抓取状态")
+        fetch_statuses = result.get("fetch_statuses", [])
+        if fetch_statuses:
+            st.dataframe(pd.DataFrame(fetch_statuses), use_container_width=True, hide_index=True)
+        else:
+            st.info("No page fetch status.")
 
     with tab_review:
         issue_rows = flatten_issues(result.get("red_reviews", []))
@@ -140,4 +170,3 @@ if result:
         if result.get("output_paths"):
             st.caption(f"Report: {result['output_paths'].get('report')}")
             st.caption(f"Log: {result['output_paths'].get('log')}")
-
