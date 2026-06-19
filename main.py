@@ -1,11 +1,11 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import asyncio
 import json
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -18,6 +18,7 @@ from retrieval import WebPageFetcher
 from retrieval.citation_formatter import CitationFormatter
 from retrieval.search import WebSearchConfig, create_search_provider
 from retrieval.source_policy import DEFAULT_USER_AGENT
+from retrieval.vector import VectorRetrievalConfig, create_retriever
 from workflow import DAGScheduler, ResearchTask
 
 
@@ -44,9 +45,17 @@ async def run_pipeline(
     search_provider: str | None = None,
     max_search_results: int | None = None,
     max_pages_per_task: int | None = None,
+    vector_store: str | None = None,
+    embedding_model: str | None = None,
+    retrieval_mode: str | None = None,
+    dense_top_n: int | None = None,
+    sparse_top_n: int | None = None,
+    final_top_k: int | None = None,
+    enable_reranker: bool | None = None,
     save_outputs: bool = False,
 ) -> dict[str, Any]:
     llm_client = LLMClient(provider=provider)
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
     search_provider_name = (search_provider or os.getenv("SEARCH_PROVIDER") or "mock").lower()
     web_search_config = WebSearchConfig(
         enabled=enable_web_search,
@@ -61,6 +70,16 @@ async def run_pipeline(
         allow_raw_content_fallback=_env_bool("TAVILY_ALLOW_RAW_CONTENT_FALLBACK", False),
     )
     search_provider_instance = create_search_provider(search_provider_name) if enable_web_search else None
+    vector_config = VectorRetrievalConfig.from_env(
+        vector_store=vector_store,
+        embedding_model=embedding_model,
+        retrieval_mode=retrieval_mode,
+        dense_top_n=dense_top_n,
+        sparse_top_n=sparse_top_n,
+        final_top_k=final_top_k,
+        enable_reranker=enable_reranker,
+    )
+    retriever = create_retriever(vector_config) if enable_web_search and vector_config.enabled() else None
     web_fetcher = (
         WebPageFetcher(
             timeout=web_search_config.fetch_timeout,
@@ -77,6 +96,9 @@ async def run_pipeline(
         web_search_config=web_search_config,
         search_provider=search_provider_instance,
         web_fetcher=web_fetcher,
+        retriever=retriever,
+        run_id=run_id,
+        retrieval_config=vector_config,
     )
     synthesizer = SynthesizerAgent(llm_client)
     red_agent = RedAgent(llm_client)
@@ -113,6 +135,11 @@ async def run_pipeline(
     search_queries = _collect_search_queries(task_results)
     fetch_statuses = _collect_fetch_statuses(task_results)
     fetch_summary = _summarize_fetch_statuses(fetch_statuses)
+    retrieval_results = _collect_retrieval_results(task_results)
+    retrieval_traces = _collect_retrieval_traces(task_results)
+    vector_upserts = _collect_vector_upserts(task_results)
+    collection_info = _collect_collection_info(retriever)
+    retriever_info = _collect_retriever_info(retriever)
 
     initial_report = await synthesizer.run(question, task_results, memories)
     final_report = initial_report
@@ -141,6 +168,7 @@ async def run_pipeline(
     rule_metrics = compute_rule_metrics(final_report, red_reviews=red_reviews)
     logs = {
         "mode": "dag_scheduler",
+        "run_id": run_id,
         "scheduler_logs": scheduler.logs,
         "concurrency": concurrency,
         "enable_red_blue": enable_red_blue,
@@ -152,6 +180,13 @@ async def run_pipeline(
         "used_source_count": len(used_sources),
         "fetch_statuses": fetch_statuses,
         "fetch_summary": fetch_summary,
+        "vector_store": vector_config.vector_store if enable_web_search else "none",
+        "retrieval_config": vector_config.to_safe_dict(),
+        "retriever_info": retriever_info,
+        "collection_info": collection_info,
+        "retrieval_results": retrieval_results,
+        "retrieval_traces": retrieval_traces,
+        "vector_upserts": vector_upserts,
         "memory_count": len(memories),
         "deduplicated_memory_count": deduplicated_count,
         "memory_conflicts": memory_conflicts,
@@ -182,11 +217,16 @@ async def run_pipeline(
                 "search_queries": search_queries,
                 "fetch_statuses": fetch_statuses,
                 "fetch_summary": fetch_summary,
+                "retrieval_results": retrieval_results,
+                "retrieval_traces": retrieval_traces,
+                "vector_upserts": vector_upserts,
+                "collection_info": collection_info,
+                "retriever_info": retriever_info,
                 "logs": logs,
             },
         )
 
-    return {
+    response = {
         "question": question,
         "tasks": [task.to_dict() for task in completed_tasks],
         "task_results": task_results,
@@ -202,9 +242,40 @@ async def run_pipeline(
         "search_queries": search_queries,
         "fetch_statuses": fetch_statuses,
         "fetch_summary": fetch_summary,
+        "retrieval_results": retrieval_results,
+        "retrieval_traces": retrieval_traces,
+        "vector_upserts": vector_upserts,
+        "collection_info": collection_info,
+        "retriever_info": retriever_info,
+        "run_id": run_id,
         "logs": logs,
         "output_paths": output_paths,
     }
+    if retriever is not None:
+        retriever.close()
+    return response
+
+def _collect_retriever_info(retriever: Any | None) -> dict[str, Any]:
+    if retriever is None:
+        return {"reranker_skipped": True, "reranker_model": "disabled", "reranker_kind": "disabled"}
+    info = getattr(retriever, "reranker_info", None)
+    if not info:
+        return {}
+    try:
+        return dict(info())
+    except Exception as exc:  # noqa: BLE001 - retriever info should not break pipeline output.
+        return {"error": f"{exc.__class__.__name__}: {exc}"}
+
+def _collect_collection_info(retriever: Any | None) -> dict[str, Any]:
+    if retriever is None:
+        return {}
+    info = getattr(retriever, "collection_info", None)
+    if not info:
+        return {}
+    try:
+        return dict(info())
+    except Exception as exc:  # noqa: BLE001 - collection info should not break pipeline output.
+        return {"error": f"{exc.__class__.__name__}: {exc}"}
 
 
 def _collect_search_queries(task_results: list[dict[str, Any]]) -> list[str]:
@@ -242,6 +313,49 @@ def _collect_fetch_statuses(task_results: list[dict[str, Any]]) -> list[dict[str
             if isinstance(status, dict) and status.get("source_id"):
                 statuses[str(status["source_id"])] = status
     return [statuses[key] for key in sorted(statuses, key=_source_sort_key)]
+
+
+def _collect_retrieval_results(task_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in task_results:
+        task = item.get("task", {})
+        result = item.get("result", {})
+        if not isinstance(result, dict):
+            continue
+        for hit in result.get("retrieval_results", []):
+            if isinstance(hit, dict):
+                row = dict(hit)
+                row["task_id"] = task.get("id")
+                rows.append(row)
+    return rows
+
+def _collect_retrieval_traces(task_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in task_results:
+        task = item.get("task", {})
+        result = item.get("result", {})
+        if not isinstance(result, dict):
+            continue
+        trace = result.get("retrieval_trace")
+        if isinstance(trace, dict) and trace:
+            row = dict(trace)
+            row["task_id"] = task.get("id")
+            rows.append(row)
+    return rows
+
+def _collect_vector_upserts(task_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in task_results:
+        task = item.get("task", {})
+        result = item.get("result", {})
+        if not isinstance(result, dict):
+            continue
+        upsert = result.get("vector_upsert")
+        if isinstance(upsert, dict):
+            row = dict(upsert)
+            row["task_id"] = task.get("id")
+            rows.append(row)
+    return rows
 
 
 def _summarize_fetch_statuses(fetch_statuses: list[dict[str, Any]]) -> dict[str, Any]:
@@ -322,6 +436,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--search-provider", default=None, choices=["mock", "tavily"])
     parser.add_argument("--max-search-results", default=None, type=int)
     parser.add_argument("--max-pages-per-task", default=None, type=int)
+    parser.add_argument("--vector-store", default=None, choices=["none", "qdrant"])
+    parser.add_argument("--embedding-model", default=None)
+    parser.add_argument("--retrieval-mode", default=None, choices=["dense", "sparse", "bm25", "hybrid"])
+    parser.add_argument("--dense-top-n", default=None, type=int)
+    parser.add_argument("--sparse-top-n", default=None, type=int)
+    parser.add_argument("--final-top-k", default=None, type=int)
+    parser.add_argument("--enable-reranker", action="store_true", default=None)
     return parser.parse_args()
 
 
@@ -336,6 +457,13 @@ def main() -> None:
             search_provider=args.search_provider,
             max_search_results=args.max_search_results,
             max_pages_per_task=args.max_pages_per_task,
+            vector_store=args.vector_store,
+            embedding_model=args.embedding_model,
+            retrieval_mode=args.retrieval_mode,
+            dense_top_n=args.dense_top_n,
+            sparse_top_n=args.sparse_top_n,
+            final_top_k=args.final_top_k,
+            enable_reranker=args.enable_reranker,
             save_outputs=True,
         )
     )
@@ -352,6 +480,20 @@ def main() -> None:
             f"failed={fetch_summary.get('failed', 0)}, "
             f"fallback={fetch_summary.get('fallback_success', 0)}, "
             f"distinct_success_domains={fetch_summary.get('distinct_success_domains', 0)}"
+        )
+    vector_upserts = result.get("vector_upserts", [])
+    if vector_upserts:
+        upserted = sum(int(item.get("upserted", 0)) for item in vector_upserts)
+        skipped = sum(int(item.get("skipped_duplicates", 0)) for item in vector_upserts)
+        retriever_info = result.get("retriever_info") or result.get("logs", {}).get("retriever_info", {})
+        print(
+            "Vector summary: "
+            f"store={result['logs'].get('vector_store')}, "
+            f"retrieval_mode={result['logs'].get('retrieval_config', {}).get('retrieval_mode')}, "
+            f"upserted={upserted}, skipped_duplicates={skipped}, "
+            f"retrieved={len(result.get('retrieval_results', []))}, "
+            f"reranker_skipped={retriever_info.get('reranker_skipped')}, "
+            f"reranker_kind={retriever_info.get('reranker_kind')}"
         )
     print(f"Report saved to: {result['output_paths'].get('report')}")
     print(f"Log saved to: {result['output_paths'].get('log')}")

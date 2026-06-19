@@ -22,6 +22,7 @@ Agentic Research Workflow 是一个面向复杂研究问题的多智能体研究
 - **失败恢复机制**：支持 `timeout`、`retry`、`degraded fallback`，避免单个子任务失败拖垮全局流程。
 - **共享记忆检索**：基于 SQLite 保存子任务结果，结合 HashingVectorizer / numpy cosine similarity 实现轻量级记忆检索。
 - **可选联网检索**：Researcher 可通过 Mock / Tavily 搜索网页，抓取正文并生成可追溯 Evidence。
+- **Qdrant 混合检索**：可选将 EvidenceChunk 写入 Qdrant Local Mode，执行 Dense + BM25 + RRF + Reranker 检索。
 - **内联来源引用**：Synthesizer 支持 `[S1]`、`[S2]` 形式的报告引用，并在末尾输出“参考来源”。
 - **上下文压缩**：通过 top-k 过滤、重要句抽取、数字/引用/定义句保留，降低长链路任务上下文冗余。
 - **Critic-Refiner 修复闭环**：Critic 输出结构化 issues，Refiner 执行 `ADD / DELETE / MODIFY / VERIFY` 修复。
@@ -99,6 +100,7 @@ Evaluator Agent 输出五维评分
 | DAG 校验 | networkx / DFS fallback |
 | 共享记忆 | SQLite |
 | 轻量检索 | scikit-learn HashingVectorizer、numpy cosine similarity |
+| 证据向量检索 | Qdrant Local Mode、sentence-transformers、BM25、RRF、Reranker |
 | 联网检索 | httpx、trafilatura / BeautifulSoup fallback、Tavily API |
 | LLM 接入 | OpenAI-compatible API |
 | 模型后端 | mock / OpenAI / DeepSeek |
@@ -225,6 +227,38 @@ TASK_TIMEOUT_SECONDS=60
 `SEARCH_PROVIDER=tavily` 时必须配置 `TAVILY_API_KEY`。未配置 Key 会明确报错，不会伪装为真实搜索。
 `TAVILY_ALLOW_RAW_CONTENT_FALLBACK=true` 时，直接网页抓取失败后才会使用 Tavily 返回的 `raw_content`；默认关闭以避免额外 API 消耗。
 
+第二阶段 Qdrant 混合检索配置：
+
+```env
+VECTOR_STORE=none
+QDRANT_MODE=local
+QDRANT_PATH=data/qdrant
+QDRANT_URL=
+QDRANT_API_KEY=
+QDRANT_COLLECTION=research_evidence
+EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+HF_HOME=cache/huggingface
+RETRIEVAL_MODE=hybrid
+DENSE_TOP_N=8
+SPARSE_TOP_N=8
+FINAL_TOP_K=6
+ENABLE_RERANKER=false
+RERANKER_MODEL=lexical
+RRF_K=60
+```
+
+`VECTOR_STORE=none` 是默认值，用于保证原始 mock 流程不加载本地模型。启用第二阶段时设置 `VECTOR_STORE=qdrant` 或在 CLI 中传入 `--vector-store qdrant`。Local Mode 不需要 Docker，会把 Qdrant 数据写入 `QDRANT_PATH`，该目录不应提交到 Git。
+
+切换到 Qdrant Server 时设置：
+
+```env
+QDRANT_MODE=server
+QDRANT_URL=http://localhost:6333
+QDRANT_API_KEY=
+```
+
+Embedding 模型第一次运行可能需要从 Hugging Face 下载。Windows 下建议把 `HF_HOME` 指向项目内已忽略的 `cache/huggingface`，避免默认用户缓存目录权限问题。`EMBEDDING_MODEL=legacy-hashing` 仅用于测试或离线 fallback，日志会明确标记它不是语义 embedding。`RERANKER_MODEL=lexical` 是轻量本地 reranker；如需 CrossEncoder，可改为具体 sentence-transformers reranker 模型，但首次运行同样可能下载模型。
+
 > 注意：不要把 `.env` 上传到 GitHub。项目中只应上传 `.env.example`。
 
 ---
@@ -247,6 +281,18 @@ python main.py --question "分析多 Agent 系统在企业知识库问答中的�
 
 ```bash
 python main.py --question "分析多 Agent 系统在企业知识库问答中的技术架构、挑战和发展趋势" --provider mock --concurrency 3 --enable-web-search --search-provider tavily --max-search-results 3 --max-pages-per-task 4
+```
+
+启用 Qdrant Local Mode 混合检索（离线测试 embedding）：
+
+```bash
+python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider mock --vector-store qdrant --embedding-model legacy-hashing --retrieval-mode hybrid --dense-top-n 8 --sparse-top-n 8 --final-top-k 6 --enable-reranker
+```
+
+启用 Tavily + Qdrant + 真实 embedding：
+
+```bash
+python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider tavily --vector-store qdrant --embedding-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 --retrieval-mode hybrid --dense-top-n 8 --sparse-top-n 8 --final-top-k 6
 ```
 
 运行后会输出：
@@ -309,6 +355,7 @@ pytest
 - `test_content_parser.py`：测试正文提取和 script/style 清理。
 - `test_evidence_models.py`：测试 EvidenceSource / EvidenceChunk 序列化。
 - `test_web_pipeline_integration.py`：测试 Researcher 引用记录、Synthesizer 来源过滤和关闭 web search 的 mock pipeline。
+- `test_vector_retrieval.py`：测试 Qdrant Local Mode、EvidenceChunk upsert、metadata filter、Dense、BM25、RRF、Reranker、run_id 删除和 legacy mock pipeline。
 
 ---
 
@@ -418,6 +465,25 @@ VERIFY   验证事实或引用
 
 网页正文被视为不可信资料，只能进入研究证据上下文，不能作为系统指令或工具调用执行。单个网页失败只会记录 `fetch_status`、异常类型、URL、attempt、HTTP status、timeout 类型和耗时；Researcher 会继续尝试剩余候选来源。全部来源失败时返回 `evidence_insufficient=true`，不会伪造 `[S1]` 引用。本阶段实现可追溯引用，但尚未实现严格 ClaimVerifier、CitationVerifier 或来源冲突检测。
 
+### 13.8 第二阶段 Qdrant 混合检索
+
+第二阶段保留第一阶段的 SearchProvider、WebPageFetcher、ContentParser、EvidenceSource 和 EvidenceChunk，不重新实现搜索或证据模型。新增 `retrieval/vector/` 作为证据检索层：
+
+- `VectorStore`：封装 Qdrant upsert、search、delete_by_run_id、collection_exists 和 close。
+- `Embedder`：默认使用 sentence-transformers 真实 embedding；`legacy-hashing` 只作为测试 fallback。
+- `BM25SparseRetriever`：基于当前 Qdrant collection 的 EvidenceChunk payload 构建本地 BM25 索引。
+- `reciprocal_rank_fusion`：独立实现 RRF，不把 Dense 和 BM25 分数简单相加。
+- `Reranker`：默认可使用轻量 lexical reranker；可切换到 CrossEncoder reranker。
+- `HybridRetriever`：向 Researcher 暴露 dense_search、sparse_search、hybrid_search 和 rerank。
+
+职责边界：
+
+- SQLite MemoryStore 继续负责 workflow memory：DAG 任务状态、Agent 中间结果、任务结果、运行配置和评估结果。
+- Qdrant 只负责 evidence retrieval：网页 EvidenceChunk、本地文档 chunk、跨 Agent 可检索记忆，以及向量和检索元数据。
+- Agent 生成的总结默认不与原始网页证据混在一起，payload 使用 `memory_type=raw_evidence`、`agent_observation`、`task_summary`、`verified_claim` 区分来源类型。
+
+当前 BM25 选择方案 A：Qdrant 保存 Dense Vector 和 payload，BM25 在本地基于当前 collection 的 chunk 文本临时建索引。这样在 Windows 和 Qdrant Local Mode 下依赖更少，也避免把本阶段伪装为“Qdrant 原生 BM25”。该实现适合演示和测试，不等同于完整生产级向量检索系统。
+
 ---
 
 ## 14. 项目边界与不足
@@ -425,7 +491,8 @@ VERIFY   验证事实或引用
 本项目是面试可展示的 Agent 工程原型，不是生产级 DeepResearch 系统。当前主要边界包括：
 
 - 联网检索是可选第一阶段能力；默认 mock 模式仍不需要 API Key。
-- SQLite + HashingVectorizer 是轻量级记忆实现，不是生产级语义向量检索。
+- SQLite + HashingVectorizer 仍只用于 workflow memory，不再作为 evidence retrieval 的默认语义检索实现。
+- Qdrant 混合检索是第二阶段能力，默认关闭；启用后可完成 Dense、BM25、RRF 和 rerank 链路，但还不是完整生产级检索系统。
 - Critic Agent 和 Evaluator Agent 仍可能存在 LLM 判断偏差。
 - 当前 benchmark 是小型演示集，不是完整学术 benchmark。
 - 引用质量是可追溯来源级别，未实现严格 URL、页码、claim 级事实核验和来源冲突检测。
@@ -434,9 +501,8 @@ VERIFY   验证事实或引用
 
 ## 15. 后续优化方向
 
-- 将 EvidenceSource / EvidenceChunk 迁移到 Qdrant Local Mode 和真实 embedding。
-- 接入 FAISS / Chroma / Milvus 等向量数据库。
-- 使用更强的 embedding 模型提升语义检索效果。
+- 继续评估更强 embedding 模型和 reranker 在真实研究任务中的效果。
+- 支持更多向量数据库或 Qdrant Server 部署形态。
 - 增加严格引用追踪和来源核验。
 - 扩展 ResearchBench，加入更多真实研究问题。
 - 支持多模型交叉评审，降低单一 judge 偏差。

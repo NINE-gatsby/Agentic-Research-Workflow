@@ -8,6 +8,7 @@ outputs/
 *.sqlite
 data/qdrant/
 .qdrant/
+qdrant_storage/
 cache/
 *.cache
 .DS_Store

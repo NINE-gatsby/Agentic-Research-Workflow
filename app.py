@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 from typing import Any
@@ -52,6 +52,16 @@ with st.sidebar:
     search_provider = st.selectbox("搜索 provider", ["mock", "tavily"], index=0)
     max_search_results = st.slider("每个查询搜索结果数", min_value=1, max_value=5, value=3)
     max_pages_per_task = st.slider("每个任务最多抓取网页", min_value=1, max_value=6, value=4)
+    vector_store = st.selectbox("Vector store", ["none", "qdrant"], index=0)
+    retrieval_mode = st.selectbox("Retrieval mode", ["hybrid", "dense", "sparse"], index=0)
+    embedding_model = st.text_input(
+        "Embedding model",
+        value="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    )
+    dense_top_n = st.slider("Dense top-N", min_value=1, max_value=20, value=8)
+    sparse_top_n = st.slider("Sparse top-N", min_value=1, max_value=20, value=8)
+    final_top_k = st.slider("Final top-K", min_value=1, max_value=10, value=6)
+    enable_reranker = st.checkbox("Enable reranker", value=False)
 
 question = st.text_area(
     "研究问题",
@@ -75,6 +85,13 @@ if run_clicked:
                     search_provider=search_provider,
                     max_search_results=max_search_results,
                     max_pages_per_task=max_pages_per_task,
+                    vector_store=vector_store,
+                    embedding_model=embedding_model,
+                    retrieval_mode=retrieval_mode,
+                    dense_top_n=dense_top_n,
+                    sparse_top_n=sparse_top_n,
+                    final_top_k=final_top_k,
+                    enable_reranker=enable_reranker,
                     save_outputs=True,
                 )
             )
@@ -97,8 +114,8 @@ if result:
         ]
     )
 
-    tab_dag, tab_tasks, tab_reports, tab_sources, tab_review, tab_eval = st.tabs(
-        ["DAG", "任务结果", "报告", "搜索与来源", "Red-Blue", "评估"]
+    tab_dag, tab_tasks, tab_reports, tab_sources, tab_retrieval, tab_review, tab_eval = st.tabs(
+        ["DAG", "任务结果", "报告", "搜索与来源", "Retrieval", "Red-Blue", "评估"]
     )
 
     with tab_dag:
@@ -144,6 +161,70 @@ if result:
             st.dataframe(pd.DataFrame(fetch_statuses), use_container_width=True, hide_index=True)
         else:
             st.info("No page fetch status.")
+
+    with tab_retrieval:
+        st.subheader("Retrieval config")
+        st.json(result.get("logs", {}).get("retrieval_config", {}))
+
+        st.subheader("Collection info")
+        collection_info = result.get("collection_info") or result.get("logs", {}).get("collection_info", {})
+        if collection_info:
+            st.json(collection_info)
+        else:
+            st.info("No vector collection is active.")
+
+        st.subheader("Vector upserts")
+        vector_upserts = result.get("vector_upserts", [])
+        if vector_upserts:
+            st.dataframe(pd.DataFrame(vector_upserts), use_container_width=True, hide_index=True)
+        else:
+            st.info("No vector upserts. Set vector store to qdrant and enable web search.")
+
+        st.subheader("Retrieval results")
+        retrieval_rows = []
+        for hit in result.get("retrieval_results", []):
+            payload = hit.get("payload", {}) if isinstance(hit, dict) else {}
+            retrieval_rows.append(
+                {
+                    "task_id": hit.get("task_id"),
+                    "final_rank": hit.get("final_rank"),
+                    "dense_rank": hit.get("dense_rank"),
+                    "bm25_rank": hit.get("bm25_rank", hit.get("sparse_rank")),
+                    "rrf_score": hit.get("rrf_score"),
+                    "rerank_score": hit.get("rerank_score"),
+                    "source_id": hit.get("source_id"),
+                    "chunk_id": hit.get("chunk_id"),
+                    "domain": payload.get("domain"),
+                    "memory_type": payload.get("memory_type"),
+                    "verification_status": payload.get("verification_status"),
+                    "title": hit.get("title"),
+                    "url": hit.get("url"),
+                }
+            )
+        if retrieval_rows:
+            st.dataframe(pd.DataFrame(retrieval_rows), use_container_width=True, hide_index=True)
+            with st.expander("Payload details", expanded=False):
+                st.json(result.get("retrieval_results", []))
+        else:
+            st.info("No retrieval results.")
+
+        st.subheader("Retrieval trace")
+        retrieval_traces = result.get("retrieval_traces", [])
+        if retrieval_traces:
+            for trace in retrieval_traces:
+                task_id = trace.get("task_id", "")
+                with st.expander(f"{task_id} retrieval stages", expanded=False):
+                    st.write("Dense rankings")
+                    st.dataframe(pd.DataFrame(trace.get("dense_rankings", [])), use_container_width=True, hide_index=True)
+                    st.write("BM25 rankings")
+                    st.dataframe(pd.DataFrame(trace.get("bm25_rankings", [])), use_container_width=True, hide_index=True)
+                    st.write("RRF rankings")
+                    st.dataframe(pd.DataFrame(trace.get("rrf_rankings", [])), use_container_width=True, hide_index=True)
+                    st.write("Final rankings")
+                    st.dataframe(pd.DataFrame(trace.get("final_rankings", [])), use_container_width=True, hide_index=True)
+                    st.json({key: trace.get(key) for key in ("reranker_model", "reranker_kind", "reranker_skipped", "reranker_fallback")})
+        else:
+            st.info("No retrieval trace.")
 
     with tab_review:
         issue_rows = flatten_issues(result.get("red_reviews", []))

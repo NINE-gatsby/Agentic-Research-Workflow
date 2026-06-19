@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import logging
@@ -12,6 +12,7 @@ from retrieval import ContentParser, EvidenceChunk, EvidenceStore, WebPageFetche
 from retrieval.citation_formatter import CitationFormatter
 from retrieval.search import MockSearchProvider, SearchProvider, WebSearchConfig
 from retrieval.source_policy import normalize_url, select_search_results
+from retrieval.vector import Retriever, VectorRetrievalConfig
 
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,9 @@ class ResearcherAgent:
         web_fetcher: WebPageFetcher | None = None,
         content_parser: ContentParser | None = None,
         evidence_store: EvidenceStore | None = None,
+        retriever: Retriever | None = None,
+        run_id: str = "default_run",
+        retrieval_config: VectorRetrievalConfig | None = None,
     ) -> None:
         self.llm_client = llm_client or LLMClient()
         self.prompt_path = Path(__file__).resolve().parents[1] / "prompts" / "researcher_prompt.txt"
@@ -34,6 +38,9 @@ class ResearcherAgent:
         self.web_fetcher = web_fetcher
         self.content_parser = content_parser or ContentParser()
         self.evidence_store = evidence_store or EvidenceStore()
+        self.retriever = retriever
+        self.run_id = run_id
+        self.retrieval_config = retrieval_config or VectorRetrievalConfig()
         self._fetch_status_by_source_id: dict[str, dict[str, Any]] = {}
 
     def _load_prompt(self) -> str:
@@ -67,6 +74,9 @@ class ResearcherAgent:
                 "search_results": list(web_payload.get("search_results", [])),
                 "web_sources": list(web_payload.get("web_sources", [])),
                 "fetch_statuses": list(web_payload.get("fetch_statuses", [])),
+                "retrieval_results": list(web_payload.get("retrieval_results", [])),
+                "retrieval_trace": web_payload.get("retrieval_trace", {}),
+                "vector_upsert": web_payload.get("vector_upsert"),
                 "limitations": [
                     "本阶段实现来源追踪和内联引用，但尚未实现严格事实验证。",
                     *list(web_payload.get("limitations", [])),
@@ -88,6 +98,9 @@ class ResearcherAgent:
                 "web_sources": list(web_payload.get("web_sources", [])),
                 "fetch_statuses": list(web_payload.get("fetch_statuses", [])),
                 "failed_sources": list(web_payload.get("failed_sources", [])),
+                "retrieval_results": list(web_payload.get("retrieval_results", [])),
+                "retrieval_trace": web_payload.get("retrieval_trace", {}),
+                "vector_upsert": web_payload.get("vector_upsert"),
                 "evidence_insufficient": True,
                 "limitations": [
                     "证据不足：所有候选网页均抓取失败、不可访问、非 HTML 或正文为空。",
@@ -122,6 +135,9 @@ class ResearcherAgent:
             "web_sources": [],
             "fetch_statuses": [],
             "failed_sources": [],
+            "retrieval_results": [],
+            "retrieval_trace": {},
+            "vector_upsert": None,
             "evidence_insufficient": False,
         }
 
@@ -209,7 +225,10 @@ class ResearcherAgent:
             if output.get("failed_source"):
                 failed_sources.append(output["failed_source"])
 
-        selected_chunks = chunks[: max(1, self.web_search_config.max_pages_per_task * 2)]
+        selected_chunks, retrieval_results, retrieval_trace, vector_upsert, retrieval_limitations = (
+            await self._select_chunks_with_retriever(task, question, chunks)
+        )
+        limitations.extend(retrieval_limitations)
         used_source_ids = self._unique([chunk.source_id for chunk in selected_chunks])
         evidence_quotes = [self._quote_from_chunk(chunk) for chunk in selected_chunks]
         web_sources = self.evidence_store.source_dicts()
@@ -225,6 +244,9 @@ class ResearcherAgent:
             "web_sources": web_sources,
             "fetch_statuses": fetch_statuses,
             "failed_sources": failed_sources,
+            "retrieval_results": retrieval_results,
+            "retrieval_trace": retrieval_trace,
+            "vector_upsert": vector_upsert,
             "evidence_insufficient": evidence_insufficient,
             "limitations": limitations,
         }
@@ -361,6 +383,80 @@ class ResearcherAgent:
                 },
             }
 
+    async def _select_chunks_with_retriever(
+        self,
+        task: Any,
+        question: str,
+        chunks: list[EvidenceChunk],
+    ) -> tuple[
+        list[EvidenceChunk],
+        list[dict[str, Any]],
+        dict[str, Any],
+        dict[str, Any] | None,
+        list[str],
+    ]:
+        fallback_chunks = chunks[: max(1, self.web_search_config.max_pages_per_task * 2)]
+        if not chunks or self.retriever is None:
+            return fallback_chunks, [], {}, None, []
+
+        task_id = getattr(task, "id", "")
+        filters = {
+            "run_id": self.run_id,
+            "task_id": task_id,
+            "run_task_key": f"{self.run_id}::{task_id}",
+            "memory_type": "raw_evidence",
+        }
+        sources = {source.source_id: source for source in self.evidence_store.sources()}
+        try:
+            upsert_result = await asyncio.to_thread(
+                self.retriever.upsert_chunks,
+                chunks,
+                run_id=self.run_id,
+                task_id=task_id,
+                sources=sources,
+                memory_type="raw_evidence",
+                source_type="web",
+            )
+            query_text = f"{question} {getattr(task, 'title', '')} {getattr(task, 'objective', '')}"
+            search_with_trace = getattr(self.retriever, "hybrid_search_with_trace", None)
+            if search_with_trace:
+                hits, retrieval_trace = await asyncio.to_thread(
+                    search_with_trace,
+                    query_text,
+                    dense_top_n=max(1, self.retrieval_config.dense_top_n),
+                    sparse_top_n=max(1, self.retrieval_config.sparse_top_n),
+                    final_top_k=max(1, self.retrieval_config.final_top_k),
+                    filters=filters,
+                )
+            else:
+                hits = await asyncio.to_thread(
+                    self.retriever.hybrid_search,
+                    query_text,
+                    dense_top_n=max(1, self.retrieval_config.dense_top_n),
+                    sparse_top_n=max(1, self.retrieval_config.sparse_top_n),
+                    final_top_k=max(1, self.retrieval_config.final_top_k),
+                    filters=filters,
+                )
+                retrieval_trace = {}
+        except Exception as exc:  # noqa: BLE001 - retrieval failure should not break web evidence.
+            logger.warning(
+                "Vector retrieval failed task_id=%s exception_class=%s exception_repr=%r",
+                task_id,
+                exc.__class__.__name__,
+                exc,
+            )
+            return fallback_chunks, [], {}, None, [f"Vector retrieval failed: {exc.__class__.__name__}"]
+
+        retrieval_results = [hit.to_dict() for hit in hits]
+        if not hits:
+            return (
+                fallback_chunks,
+                retrieval_results,
+                retrieval_trace,
+                upsert_result.to_dict(),
+                ["Vector retrieval returned no hits; using parsed evidence chunks."],
+            )
+        return [hit.chunk for hit in hits], retrieval_results, retrieval_trace, upsert_result.to_dict(), []
     def _generate_search_queries(self, task: Any, question: str) -> list[str]:
         candidates = [
             f"{question} {task.title}",
@@ -411,10 +507,18 @@ class ResearcherAgent:
             "web_sources",
             "fetch_statuses",
             "failed_sources",
+            "retrieval_results",
+            "retrieval_trace",
+            "vector_upsert",
             "evidence_insufficient",
         ):
             if key not in result:
-                fallback = False if key == "evidence_insufficient" else []
+                if key == "evidence_insufficient":
+                    fallback: Any = False
+                elif key == "vector_upsert":
+                    fallback = None
+                else:
+                    fallback = []
                 result[key] = web_payload.get(key, default.get(key, fallback))
         if "limitations" not in result or not isinstance(result["limitations"], list):
             result["limitations"] = default.get("limitations", [])
@@ -433,6 +537,9 @@ class ResearcherAgent:
             "web_sources": [],
             "fetch_statuses": [],
             "failed_sources": [],
+            "retrieval_results": [],
+            "retrieval_trace": {},
+            "vector_upsert": None,
             "limitations": [],
             "evidence_insufficient": False,
         }
