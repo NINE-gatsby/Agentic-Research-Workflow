@@ -46,8 +46,15 @@ async def run_pipeline(
     max_search_results: int | None = None,
     max_pages_per_task: int | None = None,
     vector_store: str | None = None,
+    qdrant_mode: str | None = None,
+    qdrant_url: str | None = None,
+    qdrant_collection: str | None = None,
     embedding_model: str | None = None,
     retrieval_mode: str | None = None,
+    sparse_backend: str | None = None,
+    bm25_model: str | None = None,
+    bm25_tokenizer: str | None = None,
+    hybrid_fusion: str | None = None,
     dense_top_n: int | None = None,
     sparse_top_n: int | None = None,
     final_top_k: int | None = None,
@@ -72,8 +79,15 @@ async def run_pipeline(
     search_provider_instance = create_search_provider(search_provider_name) if enable_web_search else None
     vector_config = VectorRetrievalConfig.from_env(
         vector_store=vector_store,
+        qdrant_mode=qdrant_mode,
+        qdrant_url=qdrant_url,
+        qdrant_collection=qdrant_collection,
         embedding_model=embedding_model,
         retrieval_mode=retrieval_mode,
+        sparse_backend=sparse_backend,
+        bm25_model=bm25_model,
+        bm25_tokenizer=bm25_tokenizer,
+        hybrid_fusion=hybrid_fusion,
         dense_top_n=dense_top_n,
         sparse_top_n=sparse_top_n,
         final_top_k=final_top_k,
@@ -437,8 +451,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-search-results", default=None, type=int)
     parser.add_argument("--max-pages-per-task", default=None, type=int)
     parser.add_argument("--vector-store", default=None, choices=["none", "qdrant"])
+    parser.add_argument("--qdrant-mode", default=None, choices=["local", "server"])
+    parser.add_argument("--qdrant-url", default=None)
+    parser.add_argument("--qdrant-collection", default=None)
     parser.add_argument("--embedding-model", default=None)
     parser.add_argument("--retrieval-mode", default=None, choices=["dense", "sparse", "bm25", "hybrid"])
+    parser.add_argument("--sparse-backend", default=None, choices=["local_bm25", "qdrant_bm25"])
+    parser.add_argument("--bm25-model", default=None)
+    parser.add_argument("--bm25-tokenizer", default=None)
+    parser.add_argument("--hybrid-fusion", default=None, choices=["rrf"])
     parser.add_argument("--dense-top-n", default=None, type=int)
     parser.add_argument("--sparse-top-n", default=None, type=int)
     parser.add_argument("--final-top-k", default=None, type=int)
@@ -458,8 +479,15 @@ def main() -> None:
             max_search_results=args.max_search_results,
             max_pages_per_task=args.max_pages_per_task,
             vector_store=args.vector_store,
+            qdrant_mode=args.qdrant_mode,
+            qdrant_url=args.qdrant_url,
+            qdrant_collection=args.qdrant_collection,
             embedding_model=args.embedding_model,
             retrieval_mode=args.retrieval_mode,
+            sparse_backend=args.sparse_backend,
+            bm25_model=args.bm25_model,
+            bm25_tokenizer=args.bm25_tokenizer,
+            hybrid_fusion=args.hybrid_fusion,
             dense_top_n=args.dense_top_n,
             sparse_top_n=args.sparse_top_n,
             final_top_k=args.final_top_k,
@@ -490,6 +518,8 @@ def main() -> None:
             "Vector summary: "
             f"store={result['logs'].get('vector_store')}, "
             f"retrieval_mode={result['logs'].get('retrieval_config', {}).get('retrieval_mode')}, "
+            f"sparse_backend={result['logs'].get('retrieval_config', {}).get('sparse_backend')}, "
+            f"fusion_backend={retriever_info.get('fusion_backend')}, "
             f"upserted={upserted}, skipped_duplicates={skipped}, "
             f"retrieved={len(result.get('retrieval_results', []))}, "
             f"reranker_skipped={retriever_info.get('reranker_skipped')}, "

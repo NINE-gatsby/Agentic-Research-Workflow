@@ -20,6 +20,10 @@ from .models import RetrievalHit, UpsertResult
 
 logger = logging.getLogger(__name__)
 
+DENSE_VECTOR_NAME = "dense"
+SPARSE_VECTOR_NAME = "bm25"
+COLLECTION_SCHEMA_VERSION = 2
+
 
 class VectorStore(Protocol):
     def upsert_chunks(
@@ -39,6 +43,26 @@ class VectorStore(Protocol):
         query: str,
         *,
         top_k: int,
+        filters: dict[str, Any] | None = None,
+    ) -> list[RetrievalHit]:
+        ...
+
+    def sparse_search(
+        self,
+        query: str,
+        *,
+        top_k: int,
+        filters: dict[str, Any] | None = None,
+    ) -> list[RetrievalHit]:
+        ...
+
+    def hybrid_search(
+        self,
+        query: str,
+        *,
+        dense_top_n: int,
+        sparse_top_n: int,
+        final_top_k: int,
         filters: dict[str, Any] | None = None,
     ) -> list[RetrievalHit]:
         ...
@@ -80,27 +104,59 @@ class QdrantVectorStore:
             return QdrantClient(path=config.qdrant_path)
         if not config.qdrant_url:
             raise ValueError("QDRANT_URL is required when QDRANT_MODE=server.")
-        return QdrantClient(url=config.qdrant_url, api_key=config.qdrant_api_key or None)
+        return QdrantClient(
+            url=config.qdrant_url,
+            api_key=config.qdrant_api_key or None,
+            grpc_port=config.qdrant_grpc_port,
+            cloud_inference=config.sparse_backend == "qdrant_bm25",
+            timeout=30,
+        )
 
     def _ensure_collection(self) -> None:
         with self._lock:
             if not self.collection_exists():
                 self.client.create_collection(
                     collection_name=self.collection_name,
-                    vectors_config=models.VectorParams(
-                        size=self._dimension,
-                        distance=models.Distance.COSINE,
-                    ),
+                    vectors_config={
+                        DENSE_VECTOR_NAME: models.VectorParams(
+                            size=self._dimension,
+                            distance=models.Distance.COSINE,
+                        )
+                    },
+                    sparse_vectors_config={
+                        SPARSE_VECTOR_NAME: models.SparseVectorParams(modifier=models.Modifier.IDF)
+                    },
+                    metadata={"schema_version": COLLECTION_SCHEMA_VERSION},
                 )
                 return
             info = self.client.get_collection(self.collection_name)
-            vectors = info.config.params.vectors
-            existing_size = getattr(vectors, "size", None)
-            if existing_size and int(existing_size) != self._dimension:
-                raise ValueError(
-                    f"Qdrant collection {self.collection_name!r} has vector dimension {existing_size}, "
-                    f"but embedder {self.embedder.model_name!r} has dimension {self._dimension}."
-                )
+            self._validate_collection_schema(info)
+
+    def _validate_collection_schema(self, info: Any) -> None:
+        metadata = getattr(getattr(info, "config", None), "metadata", None) or {}
+        schema_version = metadata.get("schema_version")
+        vectors = getattr(info.config.params, "vectors", None)
+        sparse_vectors = getattr(info.config.params, "sparse_vectors", None) or {}
+        dense = vectors.get(DENSE_VECTOR_NAME) if isinstance(vectors, dict) else None
+        sparse = sparse_vectors.get(SPARSE_VECTOR_NAME) if isinstance(sparse_vectors, dict) else None
+        sparse_modifier = getattr(sparse, "modifier", None) if sparse is not None else None
+
+        compatible = (
+            schema_version == COLLECTION_SCHEMA_VERSION
+            and dense is not None
+            and sparse is not None
+            and int(getattr(dense, "size", -1)) == self._dimension
+            and str(getattr(dense, "distance", "")) in {"Cosine", "Distance.COSINE"}
+            and sparse_modifier == models.Modifier.IDF
+        )
+        if compatible:
+            return
+        raise ValueError(
+            f"Qdrant collection {self.collection_name!r} has incompatible schema. "
+            f"Expected schema_version={COLLECTION_SCHEMA_VERSION}, named dense vector "
+            f"{DENSE_VECTOR_NAME!r}, sparse vector {SPARSE_VECTOR_NAME!r} with Modifier.IDF, "
+            f"and dense dimension {self._dimension}. Use a new QDRANT_COLLECTION or run an explicit migration."
+        )
 
     @property
     def revision(self) -> int:
@@ -120,17 +176,32 @@ class QdrantVectorStore:
                     "revision": self._revision,
                 }
             info = self.client.get_collection(self.collection_name)
-            vectors = info.config.params.vectors
+            vectors = getattr(info.config.params, "vectors", None)
+            sparse_vectors = getattr(info.config.params, "sparse_vectors", None) or {}
+            dense = vectors.get(DENSE_VECTOR_NAME) if isinstance(vectors, dict) else vectors
+            sparse = sparse_vectors.get(SPARSE_VECTOR_NAME) if isinstance(sparse_vectors, dict) else None
             count = self.client.count(self.collection_name, exact=True).count
+            metadata = getattr(info.config, "metadata", None) or {}
             return {
                 "collection": self.collection_name,
                 "exists": True,
                 "points_count": int(count),
-                "vector_size": getattr(vectors, "size", None),
-                "distance": str(getattr(vectors, "distance", "")),
-                "mode": self.config.qdrant_mode,
+                "schema_version": metadata.get("schema_version"),
+                "dense_vector_name": DENSE_VECTOR_NAME,
+                "dense_vector_size": getattr(dense, "size", None),
+                "embedding_model": self.embedder.model_name,
+                "embedding_loader": self.embedder.__class__.__name__,
+                "distance": str(getattr(dense, "distance", "")),
+                "sparse_vector_name": SPARSE_VECTOR_NAME,
+                "sparse_modifier": str(getattr(sparse, "modifier", "")) if sparse is not None else None,
+                "qdrant_mode": self.config.qdrant_mode,
                 "path": self.config.qdrant_path if self.config.qdrant_mode == "local" else None,
                 "url_configured": bool(self.config.qdrant_url),
+                "sparse_backend": self.config.sparse_backend,
+                "bm25_model": self.config.bm25_model,
+                "bm25_tokenizer": self.config.bm25_tokenizer,
+                "fusion_backend": self._fusion_backend(),
+                "fallback_used": self.config.sparse_backend == "local_bm25",
                 "revision": self._revision,
             }
 
@@ -146,6 +217,7 @@ class QdrantVectorStore:
     ) -> UpsertResult:
         points: list[models.PointStruct] = []
         payload_updates: list[tuple[str, dict[str, Any]]] = []
+        new_items: list[tuple[str, str, str, dict[str, Any]]] = []
         seen_hashes: set[str] = set()
         sources = sources or {}
         run_task_key = _run_task_key(run_id, task_id)
@@ -168,17 +240,18 @@ class QdrantVectorStore:
                 )
                 existing = self._get_existing_payload(point_id)
                 if existing is None:
-                    points.append(
-                        models.PointStruct(
-                            id=point_id,
-                            vector=self._embed_text(chunk.text, content_hash),
-                            payload=chunk_payload,
-                        )
-                    )
+                    new_items.append((point_id, chunk.text, content_hash, chunk_payload))
                 else:
                     merged = _merge_payload(existing, chunk_payload, run_task_key)
                     if merged != existing:
                         payload_updates.append((point_id, merged))
+
+            vectors_by_hash = self._embed_texts([(content_hash, text) for _, text, content_hash, _ in new_items])
+            for point_id, text, content_hash, payload in new_items:
+                vector: dict[str, Any] = {DENSE_VECTOR_NAME: vectors_by_hash[content_hash]}
+                if self.uses_native_sparse:
+                    vector[SPARSE_VECTOR_NAME] = self._bm25_document(text)
+                points.append(models.PointStruct(id=point_id, vector=vector, payload=payload))
 
             if points:
                 self.client.upsert(self.collection_name, points=points, wait=True)
@@ -212,6 +285,7 @@ class QdrantVectorStore:
             response = self.client.query_points(
                 collection_name=self.collection_name,
                 query=query_vector,
+                using=DENSE_VECTOR_NAME,
                 query_filter=_build_filter(search_filter),
                 limit=max(1, top_k),
                 with_payload=True,
@@ -221,6 +295,83 @@ class QdrantVectorStore:
             payload = dict(point.payload or {})
             hit = _hit_from_payload(str(point.id), payload, search_filter)
             hit.dense_score = float(point.score)
+            hits.append(hit)
+        return hits
+
+    def sparse_search(
+        self,
+        query: str,
+        *,
+        top_k: int,
+        filters: dict[str, Any] | None = None,
+    ) -> list[RetrievalHit]:
+        if not self.uses_native_sparse:
+            raise RuntimeError("Qdrant native sparse search requires SPARSE_BACKEND=qdrant_bm25.")
+        search_filter = _normalize_filters(filters)
+        with self._lock:
+            response = self.client.query_points(
+                collection_name=self.collection_name,
+                query=self._bm25_document(query),
+                using=SPARSE_VECTOR_NAME,
+                query_filter=_build_filter(search_filter),
+                limit=max(1, top_k),
+                with_payload=True,
+            )
+        hits: list[RetrievalHit] = []
+        for rank, point in enumerate(response.points, start=1):
+            payload = dict(point.payload or {})
+            hit = _hit_from_payload(str(point.id), payload, search_filter)
+            hit.sparse_score = float(point.score)
+            hit.sparse_rank = rank
+            hit.stages.append("sparse:qdrant_bm25")
+            hits.append(hit)
+        return hits
+
+    def hybrid_search(
+        self,
+        query: str,
+        *,
+        dense_top_n: int,
+        sparse_top_n: int,
+        final_top_k: int,
+        filters: dict[str, Any] | None = None,
+    ) -> list[RetrievalHit]:
+        if not self.uses_native_sparse:
+            raise RuntimeError("Qdrant native hybrid search requires SPARSE_BACKEND=qdrant_bm25.")
+        if self.config.hybrid_fusion != "rrf":
+            raise RuntimeError("Only HYBRID_FUSION=rrf is supported.")
+        search_filter = _normalize_filters(filters)
+        qdrant_filter = _build_filter(search_filter)
+        prefetch = [
+            models.Prefetch(
+                query=self.embedder.embed_query(query),
+                using=DENSE_VECTOR_NAME,
+                filter=qdrant_filter,
+                limit=max(1, dense_top_n),
+            ),
+            models.Prefetch(
+                query=self._bm25_document(query),
+                using=SPARSE_VECTOR_NAME,
+                filter=qdrant_filter,
+                limit=max(1, sparse_top_n),
+            ),
+        ]
+        with self._lock:
+            response = self.client.query_points(
+                collection_name=self.collection_name,
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query_filter=qdrant_filter,
+                limit=max(1, final_top_k),
+                with_payload=True,
+            )
+        hits: list[RetrievalHit] = []
+        for rank, point in enumerate(response.points, start=1):
+            payload = dict(point.payload or {})
+            hit = _hit_from_payload(str(point.id), payload, search_filter)
+            hit.rrf_score = float(point.score)
+            hit.final_rank = rank
+            hit.stages.append("qdrant:fusion_rrf")
             hits.append(hit)
         return hits
 
@@ -279,6 +430,10 @@ class QdrantVectorStore:
             if delete_ids or payload_updates:
                 self._revision += 1
 
+    @property
+    def uses_native_sparse(self) -> bool:
+        return self.config.sparse_backend == "qdrant_bm25"
+
     def close(self) -> None:
         close = getattr(self.client, "close", None)
         if close:
@@ -296,13 +451,33 @@ class QdrantVectorStore:
             return None
         return dict(records[0].payload or {})
 
-    def _embed_text(self, text: str, content_hash: str) -> list[float]:
-        cached = self._embedding_cache.get(content_hash)
-        if cached is not None:
-            return cached
-        vector = self.embedder.embed_documents([text])[0]
-        self._embedding_cache[content_hash] = vector
-        return vector
+    def _embed_texts(self, items: list[tuple[str, str]]) -> dict[str, list[float]]:
+        result: dict[str, list[float]] = {}
+        missing: list[tuple[str, str]] = []
+        for content_hash, text in items:
+            cached = self._embedding_cache.get(content_hash)
+            if cached is None:
+                missing.append((content_hash, text))
+            else:
+                result[content_hash] = cached
+        if missing:
+            vectors = self.embedder.embed_documents([text for _, text in missing])
+            for (content_hash, _), vector in zip(missing, vectors):
+                self._embedding_cache[content_hash] = vector
+                result[content_hash] = vector
+        return result
+
+    def _bm25_document(self, text: str) -> models.Document:
+        return models.Document(
+            text=text,
+            model=self.config.bm25_model,
+            options={"tokenizer": self.config.bm25_tokenizer},
+        )
+
+    def _fusion_backend(self) -> str:
+        if self.config.sparse_backend == "qdrant_bm25":
+            return f"qdrant_fusion_query_{self.config.hybrid_fusion}"
+        return "python_rrf"
 
     @staticmethod
     def _payload_for_chunk(

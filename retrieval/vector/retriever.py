@@ -62,17 +62,25 @@ class HybridRetriever:
     def __init__(
         self,
         vector_store: VectorStore,
-        sparse_retriever: BM25SparseRetriever,
+        sparse_retriever: BM25SparseRetriever | None,
         reranker: Reranker,
         *,
         retrieval_mode: str = "hybrid",
         rrf_k: int = 60,
+        sparse_backend: str = "local_bm25",
+        bm25_model: str = "qdrant/bm25",
+        bm25_tokenizer: str = "multilingual",
+        hybrid_fusion: str = "rrf",
     ) -> None:
         self.vector_store = vector_store
         self.sparse_retriever = sparse_retriever
         self.reranker = reranker
         self.retrieval_mode = retrieval_mode
         self.rrf_k = rrf_k
+        self.sparse_backend = sparse_backend
+        self.bm25_model = bm25_model
+        self.bm25_tokenizer = bm25_tokenizer
+        self.hybrid_fusion = hybrid_fusion
 
     def upsert_chunks(
         self,
@@ -114,6 +122,13 @@ class HybridRetriever:
         top_k: int,
         filters: dict[str, Any] | None = None,
     ) -> list[RetrievalHit]:
+        if self.sparse_backend == "qdrant_bm25":
+            search = getattr(self.vector_store, "sparse_search", None)
+            if search is None:
+                raise RuntimeError("VectorStore does not support Qdrant native sparse search.")
+            return search(query, top_k=top_k, filters=filters)
+        if self.sparse_retriever is None:
+            raise RuntimeError("Local BM25 sparse retriever is not configured.")
         return self.sparse_retriever.search(query, top_k=top_k, filters=filters)
 
     def hybrid_search(
@@ -155,12 +170,28 @@ class HybridRetriever:
         if mode == "dense":
             fused = dense_hits
             rrf_applied = False
+            fusion_backend = "none"
         elif mode in {"sparse", "bm25"}:
             fused = sparse_hits
             rrf_applied = False
+            fusion_backend = "none"
+        elif self.sparse_backend == "qdrant_bm25":
+            native_hybrid = getattr(self.vector_store, "hybrid_search", None)
+            if native_hybrid is None:
+                raise RuntimeError("VectorStore does not support Qdrant native hybrid search.")
+            fused = native_hybrid(
+                query,
+                dense_top_n=dense_top_n,
+                sparse_top_n=sparse_top_n,
+                final_top_k=final_top_k,
+                filters=filters,
+            )
+            rrf_applied = True
+            fusion_backend = f"qdrant_fusion_query_{self.hybrid_fusion}"
         else:
             fused = reciprocal_rank_fusion(dense_hits, sparse_hits, k=self.rrf_k)
             rrf_applied = True
+            fusion_backend = "python_rrf"
 
         final_hits = self.rerank(query, fused, top_k=final_top_k)
         trace = {
@@ -170,6 +201,10 @@ class HybridRetriever:
             "bm25_rankings": [hit.to_dict() for hit in sparse_hits],
             "rrf_applied": rrf_applied,
             "rrf_k": self.rrf_k,
+            "fusion_backend": fusion_backend,
+            "sparse_backend": self.sparse_backend,
+            "bm25_model": self.bm25_model,
+            "bm25_tokenizer": self.bm25_tokenizer,
             "rrf_rankings": [hit.to_dict() for hit in fused] if rrf_applied else [],
             "final_rankings": [hit.to_dict() for hit in final_hits],
             **self.reranker_info(),
@@ -180,11 +215,17 @@ class HybridRetriever:
         return self.reranker.rerank(query, hits, top_k)
 
     def reranker_info(self) -> dict[str, Any]:
+        fusion_backend = "qdrant_fusion_query_rrf" if self.sparse_backend == "qdrant_bm25" else "python_rrf"
         return {
             "reranker_model": getattr(self.reranker, "model_name", "unknown"),
             "reranker_kind": getattr(self.reranker, "kind", "unknown"),
             "reranker_fallback": bool(getattr(self.reranker, "fallback", False)),
             "reranker_skipped": getattr(self.reranker, "model_name", "") == "disabled",
+            "sparse_backend": self.sparse_backend,
+            "bm25_model": self.bm25_model,
+            "bm25_tokenizer": self.bm25_tokenizer,
+            "fusion_backend": fusion_backend,
+            "fallback_used": self.sparse_backend == "local_bm25",
         }
 
     def close(self) -> None:

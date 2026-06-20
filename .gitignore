@@ -1,4 +1,4 @@
-docs/
+﻿docs/
 .env
 __pycache__/
 *.pyc
@@ -13,3 +13,4 @@ cache/
 *.cache
 .DS_Store
 .pytest_cache/
+.pytest_tmp/

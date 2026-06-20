@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from .bm25 import BM25SparseRetriever
 from .config import VectorRetrievalConfig
@@ -20,7 +20,7 @@ def create_retriever(
 
     actual_embedder = embedder or create_embedder(config.embedding_model)
     vector_store = QdrantVectorStore(config, actual_embedder)
-    sparse_retriever = BM25SparseRetriever(vector_store)
+    sparse_retriever = BM25SparseRetriever(vector_store) if config.sparse_backend == "local_bm25" else None
     reranker = create_reranker(config.enable_reranker, config.reranker_model)
     return HybridRetriever(
         vector_store,
@@ -28,4 +28,8 @@ def create_retriever(
         reranker,
         retrieval_mode=config.retrieval_mode,
         rrf_k=config.rrf_k,
+        sparse_backend=config.sparse_backend,
+        bm25_model=config.bm25_model,
+        bm25_tokenizer=config.bm25_tokenizer,
+        hybrid_fusion=config.hybrid_fusion,
     )

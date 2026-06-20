@@ -1,4 +1,4 @@
-# Agentic Research Workflow
+﻿# Agentic Research Workflow
 
 > 面向复杂研究任务的多 Agent 工作流系统。  
 > 本项目将一次性大模型生成过程拆解为「任务规划 → DAG 并发执行 → 共享记忆 → 报告生成 → 对抗式修复 → 自动评估」的完整 Agent 工程闭环。
@@ -22,7 +22,7 @@ Agentic Research Workflow 是一个面向复杂研究问题的多智能体研究
 - **失败恢复机制**：支持 `timeout`、`retry`、`degraded fallback`，避免单个子任务失败拖垮全局流程。
 - **共享记忆检索**：基于 SQLite 保存子任务结果，结合 HashingVectorizer / numpy cosine similarity 实现轻量级记忆检索。
 - **可选联网检索**：Researcher 可通过 Mock / Tavily 搜索网页，抓取正文并生成可追溯 Evidence。
-- **Qdrant 混合检索**：可选将 EvidenceChunk 写入 Qdrant Local Mode，执行 Dense + BM25 + RRF + Reranker 检索。
+- **Qdrant 混合检索**：可选将 EvidenceChunk 写入 Qdrant Local/Server，支持 Dense、legacy local BM25、Qdrant native BM25 sparse vector、RRF 和 Reranker。
 - **内联来源引用**：Synthesizer 支持 `[S1]`、`[S2]` 形式的报告引用，并在末尾输出“参考来源”。
 - **上下文压缩**：通过 top-k 过滤、重要句抽取、数字/引用/定义句保留，降低长链路任务上下文冗余。
 - **Critic-Refiner 修复闭环**：Critic 输出结构化 issues，Refiner 执行 `ADD / DELETE / MODIFY / VERIFY` 修复。
@@ -100,7 +100,7 @@ Evaluator Agent 输出五维评分
 | DAG 校验 | networkx / DFS fallback |
 | 共享记忆 | SQLite |
 | 轻量检索 | scikit-learn HashingVectorizer、numpy cosine similarity |
-| 证据向量检索 | Qdrant Local Mode、sentence-transformers、BM25、RRF、Reranker |
+| 证据向量检索 | Qdrant Local/Server、sentence-transformers、Qdrant BM25 sparse vector、legacy local BM25、RRF、Reranker |
 | 联网检索 | httpx、trafilatura / BeautifulSoup fallback、Tavily API |
 | LLM 接入 | OpenAI-compatible API |
 | 模型后端 | mock / OpenAI / DeepSeek |
@@ -355,7 +355,7 @@ pytest
 - `test_content_parser.py`：测试正文提取和 script/style 清理。
 - `test_evidence_models.py`：测试 EvidenceSource / EvidenceChunk 序列化。
 - `test_web_pipeline_integration.py`：测试 Researcher 引用记录、Synthesizer 来源过滤和关闭 web search 的 mock pipeline。
-- `test_vector_retrieval.py`：测试 Qdrant Local Mode、EvidenceChunk upsert、metadata filter、Dense、BM25、RRF、Reranker、run_id 删除和 legacy mock pipeline。
+- `test_vector_retrieval.py`：测试 Qdrant Local Mode、named dense/sparse schema、EvidenceChunk upsert、metadata filter、Dense、legacy BM25、Qdrant native BM25、FusionQuery(RRF)、Reranker、run_id 删除和 legacy mock pipeline。
 
 ---
 
@@ -471,8 +471,8 @@ VERIFY   验证事实或引用
 
 - `VectorStore`：封装 Qdrant upsert、search、delete_by_run_id、collection_exists 和 close。
 - `Embedder`：默认使用 sentence-transformers 真实 embedding；`legacy-hashing` 只作为测试 fallback。
-- `BM25SparseRetriever`：基于当前 Qdrant collection 的 EvidenceChunk payload 构建本地 BM25 索引。
-- `reciprocal_rank_fusion`：独立实现 RRF，不把 Dense 和 BM25 分数简单相加。
+- `BM25SparseRetriever`：legacy fallback，基于当前 Qdrant collection 的 EvidenceChunk payload 构建本地 BM25 索引，用于离线测试和消融对照。
+- `reciprocal_rank_fusion`：legacy local_bm25 路径中的 Python RRF；qdrant_bm25 路径使用 Qdrant Universal Query API 的 FusionQuery(RRF)。
 - `Reranker`：默认可使用轻量 lexical reranker；可切换到 CrossEncoder reranker。
 - `HybridRetriever`：向 Researcher 暴露 dense_search、sparse_search、hybrid_search 和 rerank。
 
@@ -482,7 +482,7 @@ VERIFY   验证事实或引用
 - Qdrant 只负责 evidence retrieval：网页 EvidenceChunk、本地文档 chunk、跨 Agent 可检索记忆，以及向量和检索元数据。
 - Agent 生成的总结默认不与原始网页证据混在一起，payload 使用 `memory_type=raw_evidence`、`agent_observation`、`task_summary`、`verified_claim` 区分来源类型。
 
-当前 BM25 选择方案 A：Qdrant 保存 Dense Vector 和 payload，BM25 在本地基于当前 collection 的 chunk 文本临时建索引。这样在 Windows 和 Qdrant Local Mode 下依赖更少，也避免把本阶段伪装为“Qdrant 原生 BM25”。该实现适合演示和测试，不等同于完整生产级向量检索系统。
+当前支持两条 Sparse 路径：`SPARSE_BACKEND=local_bm25` 保留 Python 本地 BM25 fallback；`SPARSE_BACKEND=qdrant_bm25` 要求 `QDRANT_MODE=server`，使用 Qdrant collection 中的 named dense vector `dense` 和 sparse vector `bm25`，写入 `models.Document(model="qdrant/bm25", options={"tokenizer":"multilingual"})`，查询使用 Universal Query API 的 `FusionQuery(Fusion.RRF)`。本地 jieba BM25 不会被描述为 Qdrant 原生 BM25。
 
 ---
 
@@ -527,3 +527,51 @@ VERIFY   验证事实或引用
 ## 17. License
 
 本项目仅用于个人学习、实习求职和技术展示。
+
+### Qdrant Docker Server Mode (Stage 2.5)
+
+Windows + Docker Desktop + WSL 2 backend 下，Qdrant Server 使用独立 Compose 文件启动。Compose 使用 Docker named volume `qdrant_storage` 持久化数据，不把 Windows 本地目录 bind mount 到 `/qdrant/storage`。
+
+```powershell
+docker compose -f docker-compose.qdrant.yml up -d
+docker compose -f docker-compose.qdrant.yml ps
+Invoke-WebRequest -UseBasicParsing http://localhost:6333/healthz
+```
+
+Dashboard 地址：
+
+```text
+http://localhost:6333/dashboard
+```
+
+停止服务但保留 Qdrant 数据：
+
+```powershell
+docker compose -f docker-compose.qdrant.yml down
+```
+
+彻底删除 Qdrant named volume 数据时才执行下面命令，本项目不会自动执行：
+
+```powershell
+docker compose -f docker-compose.qdrant.yml down -v
+```
+
+启用 Qdrant native BM25 sparse vector + server-side RRF：
+
+```powershell
+python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider mock --vector-store qdrant --qdrant-mode server --qdrant-url http://localhost:6333 --qdrant-collection research_evidence_native --embedding-model legacy-hashing --retrieval-mode hybrid --sparse-backend qdrant_bm25 --bm25-model qdrant/bm25 --bm25-tokenizer multilingual --hybrid-fusion rrf --dense-top-n 8 --sparse-top-n 8 --final-top-k 6
+```
+
+Collection schema version 为 `2`。如果已有 collection 是旧的 unnamed dense vector 结构，程序会报错并要求使用新的 `QDRANT_COLLECTION` 或执行显式迁移；不会静默删除或重建旧数据。
+### Retrieval Contrast Samples
+
+阶段 2.5 增加了一个小型检索诊断脚本，用来人工查看 Dense、Qdrant BM25 和 Native Hybrid RRF 的真实排名差异。它不是完整评测体系，不输出准确率提升结论。
+
+```powershell
+$env:HF_HOME="cache\huggingface"
+python -m eval.retrieval_contrast --collection stage25_distinct_retrieval_samples
+```
+
+样例包含：
+- 语义相似但关键词不同的 Dense 优势查询，例如 `automobile safety measures`。
+- 专有名词精确匹配的 BM25 优势查询，例如 `QDR-7391`。

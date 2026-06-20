@@ -53,7 +53,14 @@ with st.sidebar:
     max_search_results = st.slider("每个查询搜索结果数", min_value=1, max_value=5, value=3)
     max_pages_per_task = st.slider("每个任务最多抓取网页", min_value=1, max_value=6, value=4)
     vector_store = st.selectbox("Vector store", ["none", "qdrant"], index=0)
+    qdrant_mode = st.selectbox("Qdrant mode", ["local", "server"], index=0)
+    qdrant_url = st.text_input("Qdrant URL", value="http://localhost:6333")
+    qdrant_collection = st.text_input("Qdrant collection", value="research_evidence")
     retrieval_mode = st.selectbox("Retrieval mode", ["hybrid", "dense", "sparse"], index=0)
+    sparse_backend = st.selectbox("Sparse backend", ["local_bm25", "qdrant_bm25"], index=0)
+    bm25_model = st.text_input("BM25 model", value="qdrant/bm25")
+    bm25_tokenizer = st.text_input("BM25 tokenizer", value="multilingual")
+    hybrid_fusion = st.selectbox("Hybrid fusion", ["rrf"], index=0)
     embedding_model = st.text_input(
         "Embedding model",
         value="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
@@ -86,8 +93,15 @@ if run_clicked:
                     max_search_results=max_search_results,
                     max_pages_per_task=max_pages_per_task,
                     vector_store=vector_store,
+                    qdrant_mode=qdrant_mode,
+                    qdrant_url=qdrant_url,
+                    qdrant_collection=qdrant_collection,
                     embedding_model=embedding_model,
                     retrieval_mode=retrieval_mode,
+                    sparse_backend=sparse_backend,
+                    bm25_model=bm25_model,
+                    bm25_tokenizer=bm25_tokenizer,
+                    hybrid_fusion=hybrid_fusion,
                     dense_top_n=dense_top_n,
                     sparse_top_n=sparse_top_n,
                     final_top_k=final_top_k,
@@ -222,7 +236,7 @@ if result:
                     st.dataframe(pd.DataFrame(trace.get("rrf_rankings", [])), use_container_width=True, hide_index=True)
                     st.write("Final rankings")
                     st.dataframe(pd.DataFrame(trace.get("final_rankings", [])), use_container_width=True, hide_index=True)
-                    st.json({key: trace.get(key) for key in ("reranker_model", "reranker_kind", "reranker_skipped", "reranker_fallback")})
+                    st.json({key: trace.get(key) for key in ("sparse_backend", "bm25_model", "bm25_tokenizer", "fusion_backend", "reranker_model", "reranker_kind", "reranker_skipped", "reranker_fallback")})
         else:
             st.info("No retrieval trace.")
 
