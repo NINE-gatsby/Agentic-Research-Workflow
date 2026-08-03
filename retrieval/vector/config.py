@@ -67,6 +67,8 @@ class VectorRetrievalConfig:
     def validate(self) -> None:
         if self.vector_store not in {"none", "qdrant"}:
             raise ValueError(f"Unsupported VECTOR_STORE={self.vector_store!r}. Use 'none' or 'qdrant'.")
+        if self.vector_store == "none":
+            return
         if self.qdrant_mode not in {"local", "server"}:
             raise ValueError(f"Unsupported QDRANT_MODE={self.qdrant_mode!r}. Use 'local' or 'server'.")
         if self.sparse_backend not in {"local_bm25", "qdrant_bm25"}:

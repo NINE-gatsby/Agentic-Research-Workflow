@@ -1,10 +1,11 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import logging
 from pathlib import Path
 from typing import Any
 
+from context import ContextConfig, ContextManager, ContextPackage
 from llm import LLMClient
 from llm.prompt_utils import render_prompt
 from memory.compression import ContextCompressor
@@ -30,6 +31,8 @@ class ResearcherAgent:
         retriever: Retriever | None = None,
         run_id: str = "default_run",
         retrieval_config: VectorRetrievalConfig | None = None,
+        context_config: ContextConfig | None = None,
+        context_manager: ContextManager | None = None,
     ) -> None:
         self.llm_client = llm_client or LLMClient()
         self.prompt_path = Path(__file__).resolve().parents[1] / "prompts" / "researcher_prompt.txt"
@@ -41,6 +44,8 @@ class ResearcherAgent:
         self.retriever = retriever
         self.run_id = run_id
         self.retrieval_config = retrieval_config or VectorRetrievalConfig()
+        self.context_config = context_config or ContextConfig.from_env()
+        self.context_manager = context_manager or ContextManager(self.context_config)
         self._fetch_status_by_source_id: dict[str, dict[str, Any]] = {}
 
     def _load_prompt(self) -> str:
@@ -55,17 +60,18 @@ class ResearcherAgent:
         web_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         web_payload = web_payload or self._empty_web_payload()
+        base_context = self._result_context_fields(web_payload)
         if web_payload.get("evidence_quotes"):
             used_source_ids = list(web_payload.get("used_source_ids", []))
             citation = CitationFormatter.inline(used_source_ids)
             first_quotes = web_payload.get("evidence_quotes", [])[:2]
             key_points = [
                 f"{task.objective} {citation}".strip(),
-                "联网检索结果已被转换为 EvidenceChunk，并通过 source_id 保持可追溯。",
+                "Web evidence has been converted to EvidenceChunk and remains traceable by source_id and chunk_id.",
             ]
-            key_points.extend(str(item.get("quote", ""))[:180] for item in first_quotes)
+            key_points.extend(str(item.get("quote", "")) for item in first_quotes)
             return {
-                "summary": f"{task.title}：围绕“{question}”完成证据驱动的子问题分析 {citation}".strip(),
+                "summary": f"{task.title}: evidence-driven analysis for '{question}' {citation}".strip(),
                 "key_points": key_points,
                 "evidence": list(web_payload.get("evidence_quotes", [])),
                 "used_source_ids": used_source_ids,
@@ -77,18 +83,20 @@ class ResearcherAgent:
                 "retrieval_results": list(web_payload.get("retrieval_results", [])),
                 "retrieval_trace": web_payload.get("retrieval_trace", {}),
                 "vector_upsert": web_payload.get("vector_upsert"),
+                "evidence_insufficient": False,
                 "limitations": [
-                    "本阶段实现来源追踪和内联引用，但尚未实现严格事实验证。",
+                    "This stage provides traceable citations but does not perform strict claim-level verification.",
                     *list(web_payload.get("limitations", [])),
                 ],
+                **base_context,
             }
 
         if web_payload.get("evidence_insufficient"):
             return {
-                "summary": f"{task.title}：联网检索未获得可用正文证据，当前子任务证据不足。",
+                "summary": f"{task.title}: web search did not produce usable page evidence for this subtask.",
                 "key_points": [
-                    "搜索 API 返回了候选来源，但网页抓取、正文解析或 fallback 未获得可用 EvidenceChunk。",
-                    "本阶段不会把 snippet 或模型先验伪装成真实网页证据。",
+                    "Search returned candidate sources, but fetching, parsing, fallback content, or context selection produced no usable EvidenceChunk.",
+                    "The pipeline does not turn snippets or model priors into fake web evidence.",
                 ],
                 "evidence": [],
                 "used_source_ids": [],
@@ -103,30 +111,30 @@ class ResearcherAgent:
                 "vector_upsert": web_payload.get("vector_upsert"),
                 "evidence_insufficient": True,
                 "limitations": [
-                    "证据不足：所有候选网页均抓取失败、不可访问、非 HTML 或正文为空。",
+                    "Evidence is insufficient: no final context evidence block was selected.",
                     *list(web_payload.get("limitations", [])),
                 ],
+                **base_context,
             }
 
-        memory_hint = "；已参考共享记忆" if related_memory else ""
-        source_hint = "sample_sources.md"
+        memory_hint = "; shared memory used" if related_memory else ""
         return {
-            "summary": f"{task.title}：围绕“{question}”完成子问题分析{memory_hint}。",
+            "summary": f"{task.title}: subtask analysis for '{question}' completed{memory_hint}.",
             "key_points": [
                 f"{task.objective}",
-                "建议用可观测的工作流状态记录每一步推理和执行结果。",
-                "工程原型应优先保证 mock 模式、可重复运行和可解释日志。",
+                "Record workflow state for every reasoning and execution step.",
+                "Engineering prototypes should preserve mock mode, repeatable runs, and inspectable logs.",
             ],
             "evidence": [
                 {
-                    "source": source_hint,
-                    "quote": "本地知识库强调 DAG 调度、共享记忆和评估闭环是可展示原型的核心。",
+                    "source": "sample_sources.md",
+                    "quote": "The local knowledge base emphasizes DAG scheduling, shared memory, and evaluation loops as core prototype capabilities.",
                     "confidence": 0.82,
                 }
             ],
             "limitations": [
-                "当前原型不接入真实检索，事实覆盖依赖本地知识库和模型先验。",
-                "mock 模式适合流程演示，不代表真实 LLM 输出质量。",
+                "Without web search, factual coverage depends on the local knowledge base and model priors.",
+                "Mock mode demonstrates workflow behavior and does not represent real LLM output quality.",
             ],
             "used_source_ids": [],
             "evidence_quotes": [],
@@ -139,6 +147,7 @@ class ResearcherAgent:
             "retrieval_trace": {},
             "vector_upsert": None,
             "evidence_insufficient": False,
+            **base_context,
         }
 
     async def run(
@@ -166,9 +175,10 @@ class ResearcherAgent:
             expected_output=task.expected_output,
             related_memory=related_memory,
             compressed_memory=compressed_memory,
-            knowledge_base=knowledge_base[:4000],
+            knowledge_base=self._format_knowledge_base(knowledge_base),
             search_queries=web_payload.get("search_queries", []),
-            web_evidence=self._format_evidence_context(web_payload.get("evidence_chunks", [])),
+            web_evidence=web_payload.get("context_prompt")
+            or self._format_evidence_context(web_payload.get("evidence_chunks", [])),
         )
         default = self._mock_result(task, question, related_memory, knowledge_base, web_payload)
         parsed = await asyncio.to_thread(self.llm_client.generate_json, prompt, default)
@@ -225,15 +235,26 @@ class ResearcherAgent:
             if output.get("failed_source"):
                 failed_sources.append(output["failed_source"])
 
-        selected_chunks, retrieval_results, retrieval_trace, vector_upsert, retrieval_limitations = (
-            await self._select_chunks_with_retriever(task, question, chunks)
-        )
+        (
+            selected_chunks,
+            retrieval_results,
+            retrieval_trace,
+            vector_upsert,
+            retrieval_limitations,
+            context_package,
+        ) = await self._select_chunks_with_retriever(task, question, chunks)
         limitations.extend(retrieval_limitations)
-        used_source_ids = self._unique([chunk.source_id for chunk in selected_chunks])
+        if context_package:
+            used_source_ids = list(context_package.used_source_ids)
+            used_chunk_ids = list(context_package.used_chunk_ids)
+        else:
+            used_source_ids = self._unique([chunk.source_id for chunk in selected_chunks])
+            used_chunk_ids = self._unique([chunk.chunk_id for chunk in selected_chunks])
         evidence_quotes = [self._quote_from_chunk(chunk) for chunk in selected_chunks]
         web_sources = self.evidence_store.source_dicts()
         fetch_statuses = self._fetch_statuses()
         evidence_insufficient = not selected_chunks
+        context_stats = self._context_stats(context_package)
 
         return {
             "search_queries": queries,
@@ -241,16 +262,24 @@ class ResearcherAgent:
             "evidence_chunks": selected_chunks,
             "evidence_quotes": evidence_quotes,
             "used_source_ids": used_source_ids,
+            "used_chunk_ids": used_chunk_ids,
             "web_sources": web_sources,
             "fetch_statuses": fetch_statuses,
             "failed_sources": failed_sources,
             "retrieval_results": retrieval_results,
             "retrieval_trace": retrieval_trace,
             "vector_upsert": vector_upsert,
+            "context_package": context_package.to_dict() if context_package else {},
+            "context_prompt": context_package.format_for_prompt() if context_package else "",
+            "context_stats": context_stats,
+            "context_warnings": list(context_package.warnings if context_package else []),
+            "compression_ratio": context_package.compression_ratio if context_package else 0.0,
+            "original_token_count": context_package.original_token_count if context_package else 0,
+            "selected_token_count": context_package.selected_token_count if context_package else 0,
+            "discarded_count": len(context_package.discarded_items) if context_package else 0,
             "evidence_insufficient": evidence_insufficient,
             "limitations": limitations,
         }
-
     async def _collect_page_outputs(
         self,
         candidate_results: list[Any],
@@ -394,12 +423,18 @@ class ResearcherAgent:
         dict[str, Any],
         dict[str, Any] | None,
         list[str],
+        ContextPackage | None,
     ]:
         fallback_chunks = chunks[: max(1, self.web_search_config.max_pages_per_task * 2)]
-        if not chunks or self.retriever is None:
-            return fallback_chunks, [], {}, None, []
-
         task_id = getattr(task, "id", "")
+        query_text = f"{question} {getattr(task, 'title', '')} {getattr(task, 'objective', '')}"
+        if not chunks:
+            context_package = self._build_context_package(task, query_text, [])
+            return [], [], {}, None, [], context_package
+        if self.retriever is None:
+            context_package = self._build_context_package(task, query_text, fallback_chunks)
+            return self._chunks_from_context(context_package, fallback_chunks), [], {}, None, [], context_package
+
         filters = {
             "run_id": self.run_id,
             "task_id": task_id,
@@ -417,7 +452,6 @@ class ResearcherAgent:
                 memory_type="raw_evidence",
                 source_type="web",
             )
-            query_text = f"{question} {getattr(task, 'title', '')} {getattr(task, 'objective', '')}"
             search_with_trace = getattr(self.retriever, "hybrid_search_with_trace", None)
             if search_with_trace:
                 hits, retrieval_trace = await asyncio.to_thread(
@@ -425,7 +459,7 @@ class ResearcherAgent:
                     query_text,
                     dense_top_n=max(1, self.retrieval_config.dense_top_n),
                     sparse_top_n=max(1, self.retrieval_config.sparse_top_n),
-                    final_top_k=max(1, self.retrieval_config.final_top_k),
+                    final_top_k=max(1, self.retrieval_config.final_top_k, self.context_config.candidate_top_k),
                     filters=filters,
                 )
             else:
@@ -434,7 +468,7 @@ class ResearcherAgent:
                     query_text,
                     dense_top_n=max(1, self.retrieval_config.dense_top_n),
                     sparse_top_n=max(1, self.retrieval_config.sparse_top_n),
-                    final_top_k=max(1, self.retrieval_config.final_top_k),
+                    final_top_k=max(1, self.retrieval_config.final_top_k, self.context_config.candidate_top_k),
                     filters=filters,
                 )
                 retrieval_trace = {}
@@ -445,18 +479,86 @@ class ResearcherAgent:
                 exc.__class__.__name__,
                 exc,
             )
-            return fallback_chunks, [], {}, None, [f"Vector retrieval failed: {exc.__class__.__name__}"]
+            context_package = self._build_context_package(task, query_text, fallback_chunks)
+            return (
+                self._chunks_from_context(context_package, fallback_chunks),
+                [],
+                {},
+                None,
+                [f"Vector retrieval failed: {exc.__class__.__name__}"],
+                context_package,
+            )
 
         retrieval_results = [hit.to_dict() for hit in hits]
         if not hits:
+            context_package = self._build_context_package(task, query_text, fallback_chunks)
             return (
-                fallback_chunks,
+                self._chunks_from_context(context_package, fallback_chunks),
                 retrieval_results,
                 retrieval_trace,
                 upsert_result.to_dict(),
                 ["Vector retrieval returned no hits; using parsed evidence chunks."],
+                context_package,
             )
-        return [hit.chunk for hit in hits], retrieval_results, retrieval_trace, upsert_result.to_dict(), []
+        context_package = self._build_context_package(task, query_text, hits)
+        return (
+            self._chunks_from_context(context_package, [hit.chunk for hit in hits]),
+            retrieval_results,
+            retrieval_trace,
+            upsert_result.to_dict(),
+            [],
+            context_package,
+        )
+
+    def _build_context_package(
+        self,
+        task: Any,
+        query_text: str,
+        candidates: list[Any],
+    ) -> ContextPackage | None:
+        if not self.context_config.enabled:
+            return None
+        try:
+            return self.context_manager.build_context(
+                query=query_text,
+                task=task,
+                candidates=candidates,
+                token_budget=self.context_config.researcher_context_budget,
+                mode="researcher",
+                run_id=self.run_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - context compression must degrade safely.
+            logger.warning(
+                "ContextManager failed task_id=%s exception_class=%s exception_repr=%r",
+                getattr(task, "id", ""),
+                exc.__class__.__name__,
+                exc,
+            )
+            return None
+
+    @staticmethod
+    def _chunks_from_context(
+        context_package: ContextPackage | None,
+        fallback_chunks: list[EvidenceChunk],
+    ) -> list[EvidenceChunk]:
+        if context_package is None:
+            return fallback_chunks
+        chunks: list[EvidenceChunk] = []
+        for block in context_package.evidence_blocks:
+            chunks.append(
+                EvidenceChunk(
+                    chunk_id=block.chunk_id,
+                    source_id=block.source_id,
+                    text=block.selected_text,
+                    position=0,
+                    title=block.title,
+                    url=block.url,
+                    published_at=block.published_at,
+                    retrieved_at=block.retrieved_at,
+                )
+            )
+        return chunks
+
     def _generate_search_queries(self, task: Any, question: str) -> list[str]:
         candidates = [
             f"{question} {task.title}",
@@ -476,7 +578,7 @@ class ResearcherAgent:
                 f"[{chunk.source_id}] {chunk.title}\n"
                 f"URL: {chunk.url}\n"
                 f"Chunk: {chunk.chunk_id}\n"
-                f"Text: {chunk.text[:1200]}"
+                f"Text: {chunk.text}"
             )
         return "\n\n".join(lines)
 
@@ -485,7 +587,7 @@ class ResearcherAgent:
         return {
             "source_id": chunk.source_id,
             "chunk_id": chunk.chunk_id,
-            "quote": chunk.text[:500],
+            "quote": chunk.text,
             "title": chunk.title,
             "url": chunk.url,
             "published_at": chunk.published_at,
@@ -520,6 +622,9 @@ class ResearcherAgent:
                 else:
                     fallback = []
                 result[key] = web_payload.get(key, default.get(key, fallback))
+        for key, value in ResearcherAgent._result_context_fields(web_payload).items():
+            if key not in result:
+                result[key] = value
         if "limitations" not in result or not isinstance(result["limitations"], list):
             result["limitations"] = default.get("limitations", [])
         if "evidence" not in result or not isinstance(result["evidence"], list):
@@ -534,12 +639,20 @@ class ResearcherAgent:
             "evidence_chunks": [],
             "evidence_quotes": [],
             "used_source_ids": [],
+            "used_chunk_ids": [],
             "web_sources": [],
             "fetch_statuses": [],
             "failed_sources": [],
             "retrieval_results": [],
             "retrieval_trace": {},
             "vector_upsert": None,
+            "context_package": {},
+            "context_stats": {"context_compression_enabled": False, "context_manager_version": "context-manager-v1"},
+            "context_warnings": [],
+            "compression_ratio": 0.0,
+            "original_token_count": 0,
+            "selected_token_count": 0,
+            "discarded_count": 0,
             "limitations": [],
             "evidence_insufficient": False,
         }
@@ -609,3 +722,63 @@ class ResearcherAgent:
             "elapsed_seconds": getattr(fetch_result, "elapsed_seconds", 0.0),
             "diagnostics": getattr(fetch_result, "diagnostics", None),
         }
+
+    @staticmethod
+    def _result_context_fields(web_payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "used_chunk_ids": list(web_payload.get("used_chunk_ids", [])),
+            "context_package": web_payload.get("context_package", {}),
+            "context_stats": web_payload.get("context_stats", {}),
+            "context_warnings": list(web_payload.get("context_warnings", [])),
+            "compression_ratio": web_payload.get("compression_ratio", 0.0),
+            "original_token_count": web_payload.get("original_token_count", 0),
+            "selected_token_count": web_payload.get("selected_token_count", 0),
+            "discarded_count": web_payload.get("discarded_count", 0),
+        }
+
+    @staticmethod
+    def _context_stats(context_package: ContextPackage | None) -> dict[str, Any]:
+        if context_package is None:
+            return {
+                "context_compression_enabled": False,
+                "context_manager_version": "context-manager-v1",
+            }
+        return {
+            "context_compression_enabled": True,
+            "context_manager_version": context_package.context_manager_version,
+            "token_counter": context_package.token_counter,
+            "tokenizer_name": context_package.tokenizer_name,
+            "candidate_count": context_package.original_candidate_count,
+            "retrieved_candidate_count": context_package.retrieved_candidate_count,
+            "valid_candidate_count": context_package.valid_candidate_count,
+            "deduplicated_candidate_count": context_package.deduplicated_candidate_count,
+            "discarded_count": context_package.discarded_count,
+            "exact_duplicate_count": context_package.exact_duplicate_count,
+            "near_duplicate_count": context_package.near_duplicate_count,
+            "selected_block_count": context_package.selected_block_count,
+            "selected_source_count": context_package.selected_source_count,
+            "distinct_domain_count": context_package.distinct_domain_count,
+            "original_token_count": context_package.original_token_count,
+            "selected_token_count": context_package.selected_token_count,
+            "compression_ratio": context_package.compression_ratio,
+            "discarded_reasons": context_package.discarded_reasons,
+            "fallback_used": context_package.fallback_used,
+            "warnings": context_package.warnings,
+            "used_source_ids": context_package.used_source_ids,
+            "used_chunk_ids": context_package.used_chunk_ids,
+        }
+
+    @staticmethod
+    def _format_knowledge_base(knowledge_base: str, max_chars: int = 4000) -> str:
+        if len(knowledge_base) <= max_chars:
+            return knowledge_base
+        paragraphs = [part.strip() for part in knowledge_base.split("\n\n") if part.strip()]
+        selected: list[str] = []
+        total = 0
+        for paragraph in paragraphs:
+            next_total = total + len(paragraph) + 2
+            if next_total > max_chars:
+                break
+            selected.append(paragraph)
+            total = next_total
+        return "\n\n".join(selected) if selected else knowledge_base[:max_chars]

@@ -1,4 +1,4 @@
-﻿# Agentic Research Workflow
+# Agentic Research Workflow
 
 > 面向复杂研究任务的多 Agent 工作流系统。  
 > 本项目将一次性大模型生成过程拆解为「任务规划 → DAG 并发执行 → 共享记忆 → 报告生成 → 对抗式修复 → 自动评估」的完整 Agent 工程闭环。
@@ -125,6 +125,7 @@ agentic-research-workflow/
 ├── workflow/                 # DAG 调度与状态机
 ├── memory/                   # 共享记忆与上下文压缩
 ├── retrieval/                # 搜索、网页抓取、正文解析、Evidence 与引用格式化
+├── context/                  # Query-aware Evidence 上下文构建与压缩
 ├── llm/                      # LLM 客户端与 JSON 解析
 ├── eval/                     # 评估模块
 ├── prompts/                  # 各 Agent Prompt
@@ -259,7 +260,30 @@ QDRANT_API_KEY=
 
 Embedding 模型第一次运行可能需要从 Hugging Face 下载。Windows 下建议把 `HF_HOME` 指向项目内已忽略的 `cache/huggingface`，避免默认用户缓存目录权限问题。`EMBEDDING_MODEL=legacy-hashing` 仅用于测试或离线 fallback，日志会明确标记它不是语义 embedding。`RERANKER_MODEL=lexical` 是轻量本地 reranker；如需 CrossEncoder，可改为具体 sentence-transformers reranker 模型，但首次运行同样可能下载模型。
 
-> 注意：不要把 `.env` 上传到 GitHub。项目中只应上传 `.env.example`。
+
+第三阶段 Query-aware Context Compression 配置：
+
+```env
+CONTEXT_COMPRESSION_ENABLED=true
+CONTEXT_CANDIDATE_TOP_K=12
+RESEARCHER_CONTEXT_BUDGET=3500
+SYNTHESIZER_CONTEXT_BUDGET=8000
+CRITIC_CONTEXT_BUDGET=5000
+REFINER_CONTEXT_BUDGET=5000
+CONTEXT_RESERVED_PROMPT_TOKENS=1000
+CONTEXT_RESERVED_OUTPUT_TOKENS=1500
+CONTEXT_MAX_CHUNKS_PER_SOURCE=2
+CONTEXT_MAX_SOURCES_PER_DOMAIN=2
+CONTEXT_MIN_DISTINCT_SOURCES=2
+CONTEXT_MAX_TOTAL_SOURCES=8
+CONTEXT_NEAR_DUP_THRESHOLD=0.92
+CONTEXT_KEEP_NEIGHBOR_SENTENCES=true
+CONTEXT_TOKEN_COUNTER=auto
+CONTEXT_TOKENIZER_MODEL=
+```
+
+Context Compression 只处理 Retriever final candidates 进入 Agent Prompt 前的上下文构建，不重新搜索网页，不重写 Qdrant 检索，也不做 Claim-level Citation Verification。默认采用抽取式压缩：校验 metadata、URL/content_hash/文本/近似去重、相邻 chunk 合并、来源多样性控制、query-aware 句子选择、数字/日期/单位/否定/限制条件保护和 token budget 分配。它不是神经网络 Prompt Compression，也不声明准确率提升。
+> 注意：不要把 .env 上传到 GitHub。项目中只应上传 .env.example。
 
 ---
 
@@ -295,6 +319,24 @@ python main.py --question "分析 AI Agent 工作流在企业研究报告生成�
 python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider tavily --vector-store qdrant --embedding-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 --retrieval-mode hybrid --dense-top-n 8 --sparse-top-n 8 --final-top-k 6
 ```
 
+
+启用第三阶段 Query-aware 上下文压缩：
+
+```powershell
+python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider mock --enable-context-compression --researcher-context-budget 3500 --synthesizer-context-budget 8000 --context-candidate-top-k 12 --max-chunks-per-source 2 --max-sources-per-domain 2 --near-duplicate-threshold 0.92
+```
+
+关闭上下文压缩并使用 legacy Evidence 格式：
+
+```powershell
+python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider mock --disable-context-compression
+```
+
+启用 Qdrant Server Native Hybrid + Context Compression：
+
+```powershell
+python main.py --question "分析 AI Agent 工作流在企业研究报告生成中的应用、风险和发展趋势" --provider mock --concurrency 2 --enable-web-search --search-provider mock --vector-store qdrant --qdrant-mode server --qdrant-url http://localhost:6333 --sparse-backend qdrant_bm25 --embedding-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 --retrieval-mode hybrid --enable-context-compression
+```
 运行后会输出：
 
 - Planner 生成的任务列表
@@ -313,6 +355,23 @@ outputs/logs/
 
 ---
 
+## Runtime Profile
+
+CLI 和 Streamlit 共用 `runtime_profiles.py` 中的同一套 Profile 解析逻辑，优先级为：显式 CLI/UI 参数 > Profile 默认值 > `.env` 普通默认值。
+
+- `mock`：不启用向量库，默认不需要 Qdrant、Tavily Key 或外网。
+- `local-hybrid`：Qdrant Local Mode + `local_bm25`。
+- `server-native`：Qdrant Server + `qdrant_bm25` + 服务端 RRF；Streamlit 会在运行前检查 `/healthz`。
+
+```powershell
+python main.py --runtime-profile mock --question "分析 AI Agent 工作流" --provider mock
+python main.py --runtime-profile local-hybrid --question "分析 AI Agent 工作流" --provider mock --enable-web-search --search-provider mock
+python main.py --runtime-profile server-native --question "分析 AI Agent 工作流" --provider mock --enable-web-search --search-provider mock
+```
+
+Streamlit 中会显示不含 API Key 的 Effective Runtime Config。Pipeline 在独立 worker 线程中创建自己的 event loop，任务结束后释放该次运行的 HTTPX 和 Qdrant 资源，不创建或关闭 Streamlit 自身的事件循环。
+
+---
 ## 10. Streamlit 可视化运行
 
 ```bash
@@ -356,6 +415,7 @@ pytest
 - `test_evidence_models.py`：测试 EvidenceSource / EvidenceChunk 序列化。
 - `test_web_pipeline_integration.py`：测试 Researcher 引用记录、Synthesizer 来源过滤和关闭 web search 的 mock pipeline。
 - `test_vector_retrieval.py`：测试 Qdrant Local Mode、named dense/sparse schema、EvidenceChunk upsert、metadata filter、Dense、legacy BM25、Qdrant native BM25、FusionQuery(RRF)、Reranker、run_id 删除和 legacy mock pipeline。
+- `test_context_manager.py`：测试 ContextPackage 序列化、去重、相邻 chunk 合并、query-aware 选句、否定/数字/日期/版本保护、token budget、来源多样性和 Synthesizer 来源过滤。
 
 ---
 
@@ -496,6 +556,7 @@ VERIFY   验证事实或引用
 - Critic Agent 和 Evaluator Agent 仍可能存在 LLM 判断偏差。
 - 当前 benchmark 是小型演示集，不是完整学术 benchmark。
 - 引用质量是可追溯来源级别，未实现严格 URL、页码、claim 级事实核验和来源冲突检测。
+- Context Compression 是抽取式压缩，不能保证提升准确率；低预算下仍可能遗漏背景信息。
 
 ---
 

@@ -300,7 +300,7 @@ def test_legacy_hashing_embedder_is_explicit_fallback():
     assert len(embedder.embed_query("agent")) == 16
 
 
-def test_repeated_content_hash_across_runs_reuses_point_and_filters_metadata(tmp_path: Path):
+def test_repeated_content_hash_is_idempotent_within_run_task_and_isolated_across_runs(tmp_path: Path):
     store = _store(tmp_path)
     try:
         text = "shared agent workflow evidence"
@@ -310,18 +310,26 @@ def test_repeated_content_hash_across_runs_reuses_point_and_filters_metadata(tmp
             task_id="task_1",
             sources={"S1": _source("S1", "https://one.example.com/a")},
         )
-        count_after_first = store.collection_info()["points_count"]
-        second = store.upsert_chunks(
+        repeat_same_task = store.upsert_chunks(
+            [_chunk("S1", "S1-C1", text, "https://one.example.com/a")],
+            run_id="run_a",
+            task_id="task_1",
+            sources={"S1": _source("S1", "https://one.example.com/a")},
+        )
+        count_after_repeat = store.collection_info()["points_count"]
+        second_run = store.upsert_chunks(
             [_chunk("S9", "S9-C3", text, "https://two.example.com/a")],
             run_id="run_b",
             task_id="task_2",
             sources={"S9": _source("S9", "https://two.example.com/a")},
         )
-        count_after_second = store.collection_info()["points_count"]
+        count_after_second_run = store.collection_info()["points_count"]
 
         assert first.upserted == 1
-        assert second.upserted == 0
-        assert count_after_first == count_after_second == 1
+        assert repeat_same_task.upserted == 0
+        assert count_after_repeat == 1
+        assert second_run.upserted == 1
+        assert count_after_second_run == 2
         run_b_hits = store.search("agent workflow", top_k=5, filters={"run_id": "run_b", "task_id": "task_2"})
         assert run_b_hits[0].chunk.source_id == "S9"
         assert run_b_hits[0].chunk.chunk_id == "S9-C3"
@@ -612,3 +620,15 @@ def test_qdrant_server_requires_url_for_retriever():
     )
     with pytest.raises(ValueError, match="QDRANT_URL"):
         QdrantVectorStore(config, KeywordEmbedder())
+
+
+
+def test_invalid_qdrant_payload_reports_missing_fields():
+    fake = FakeQdrantClient()
+    store = QdrantVectorStore(_native_config(), KeywordEmbedder(), client=fake)
+    try:
+        fake.payloads["bad-point"] = {"source_id": "S1", "text": "missing chunk id"}
+        with pytest.raises(ValueError, match="missing_fields=.*chunk_id"):
+            store.search("missing", top_k=1, filters={"run_id": "run_bad", "task_id": "task_1"})
+    finally:
+        store.close()

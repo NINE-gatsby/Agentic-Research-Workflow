@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 from typing import Protocol
 
+from dotenv import load_dotenv
 from memory.embedding import LightweightEmbedder
 
 from .config import DEFAULT_EMBEDDING_MODEL
@@ -62,7 +65,11 @@ class SentenceTransformerEmbedder:
                     "Install requirements.txt or set EMBEDDING_MODEL=legacy-hashing for tests."
                 ) from exc
             try:
-                self._model = SentenceTransformer(self.model_name)
+                load_dotenv()
+                model_name_or_path = _resolve_local_model_path(self.model_name)
+                cache_folder = _model_cache_folder()
+                kwargs = {"cache_folder": cache_folder} if cache_folder and model_name_or_path == self.model_name else {}
+                self._model = SentenceTransformer(model_name_or_path, **kwargs)
             except Exception as exc:  # noqa: BLE001 - model download/load errors need context.
                 raise RuntimeError(
                     f"Embedding model {self.model_name!r} could not be loaded. "
@@ -97,8 +104,37 @@ class SentenceTransformerEmbedder:
         return self.embed_documents([text])[0]
 
 
+def _model_cache_folder() -> str | None:
+    cache_value = os.getenv("SENTENCE_TRANSFORMERS_HOME") or os.getenv("HF_HOME")
+    if not cache_value:
+        return None
+    path = Path(cache_value)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return str(path)
+
+
 def create_embedder(model_name: str | None = None) -> Embedder:
     name = (model_name or DEFAULT_EMBEDDING_MODEL).strip()
     if name in {"legacy", "legacy-hashing", "hashing"}:
         return LegacyHashingEmbedder()
     return SentenceTransformerEmbedder(name)
+
+def _resolve_local_model_path(model_name: str) -> str:
+    cache_folder = _model_cache_folder()
+    if not cache_folder or "/" not in model_name:
+        return model_name
+    namespace, name = model_name.split("/", 1)
+    model_dir = Path(cache_folder) / "hub" / f"models--{namespace}--{name}"
+    refs_main = model_dir / "refs" / "main"
+    if refs_main.exists():
+        revision = refs_main.read_text(encoding="utf-8").strip()
+        snapshot = model_dir / "snapshots" / revision
+        if snapshot.exists():
+            return str(snapshot)
+    snapshots_dir = model_dir / "snapshots"
+    if snapshots_dir.exists():
+        snapshots = sorted(path for path in snapshots_dir.iterdir() if path.is_dir())
+        if snapshots:
+            return str(snapshots[-1])
+    return model_name

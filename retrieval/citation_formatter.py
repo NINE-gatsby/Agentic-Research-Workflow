@@ -55,7 +55,7 @@ class CitationFormatter:
     def ensure_reference_section(cls, report: str, sources: list[dict[str, Any]]) -> str:
         section = cls.format_reference_section(sources)
         stripped = report.strip()
-        pattern = re.compile(r"\n##\s+参考(?:来源|依据)\n.*$", re.DOTALL)
+        pattern = re.compile(r"\n##\s+(参考来源|Sources|References)\n.*$", re.DOTALL)
         if pattern.search(stripped):
             return pattern.sub("\n" + section, stripped) + "\n"
         return f"{stripped}\n\n{section}\n"

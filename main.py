@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import asyncio
@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agents import BlueAgent, EvaluatorAgent, PlannerAgent, RedAgent, ResearcherAgent, SynthesizerAgent
+from context import ContextConfig
 from eval.metrics import compute_rule_metrics
 from llm import LLMClient
 from memory import MemoryStore
@@ -19,6 +20,12 @@ from retrieval.citation_formatter import CitationFormatter
 from retrieval.search import WebSearchConfig, create_search_provider
 from retrieval.source_policy import DEFAULT_USER_AGENT
 from retrieval.vector import VectorRetrievalConfig, create_retriever
+from runtime_profiles import (
+    RUNTIME_PROFILE_NAMES,
+    profile_value,
+    resolve_runtime_profile,
+    runtime_profile_defaults,
+)
 from workflow import DAGScheduler, ResearchTask
 
 
@@ -35,6 +42,14 @@ def _safe_slug(text: str, max_len: int = 50) -> str:
     return (slug[:max_len] or "report").lower()
 
 
+
+
+def _runtime_profile_defaults(profile: str | None) -> dict[str, Any]:
+    return runtime_profile_defaults(profile)
+
+
+def _profile_value(explicit: Any, profile_values: dict[str, Any], key: str) -> Any:
+    return profile_value(explicit, profile_values, key)
 async def run_pipeline(
     question: str,
     provider: str = "mock",
@@ -59,25 +74,23 @@ async def run_pipeline(
     sparse_top_n: int | None = None,
     final_top_k: int | None = None,
     enable_reranker: bool | None = None,
+    enable_context_compression: bool | None = None,
+    researcher_context_budget: int | None = None,
+    synthesizer_context_budget: int | None = None,
+    context_candidate_top_k: int | None = None,
+    max_chunks_per_source: int | None = None,
+    max_sources_per_domain: int | None = None,
+    near_duplicate_threshold: float | None = None,
+    keep_neighbor_sentences: bool | None = None,
+    runtime_profile: str | None = None,
+    validation_sample_limit: int = 20,
     save_outputs: bool = False,
 ) -> dict[str, Any]:
     llm_client = LLMClient(provider=provider)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-    search_provider_name = (search_provider or os.getenv("SEARCH_PROVIDER") or "mock").lower()
-    web_search_config = WebSearchConfig(
-        enabled=enable_web_search,
-        provider=search_provider_name,
-        max_search_results=max(1, max_search_results or _env_int("SEARCH_MAX_RESULTS", 3)),
-        max_pages_per_task=max(1, max_pages_per_task or _env_int("MAX_PAGES_PER_TASK", 4)),
-        max_content_chars=max(500, _env_int("WEB_MAX_CONTENT_CHARS", 8000)),
-        search_concurrency=max(1, min(concurrency, 4)),
-        fetch_timeout=max(1.0, _env_float("WEB_FETCH_TIMEOUT", 10.0)),
-        max_response_bytes=max(10_000, _env_int("WEB_MAX_RESPONSE_BYTES", 1_500_000)),
-        max_fetch_attempts_per_task=max(1, _env_int("WEB_MAX_FETCH_ATTEMPTS_PER_TASK", max_pages_per_task or 4)),
-        allow_raw_content_fallback=_env_bool("TAVILY_ALLOW_RAW_CONTENT_FALLBACK", False),
-    )
-    search_provider_instance = create_search_provider(search_provider_name) if enable_web_search else None
-    vector_config = VectorRetrievalConfig.from_env(
+    runtime_resolution = resolve_runtime_profile(
+        runtime_profile=runtime_profile,
+        search_provider=search_provider,
         vector_store=vector_store,
         qdrant_mode=qdrant_mode,
         qdrant_url=qdrant_url,
@@ -92,7 +105,32 @@ async def run_pipeline(
         sparse_top_n=sparse_top_n,
         final_top_k=final_top_k,
         enable_reranker=enable_reranker,
+        enable_context_compression=enable_context_compression,
+        researcher_context_budget=researcher_context_budget,
+        synthesizer_context_budget=synthesizer_context_budget,
+        context_candidate_top_k=context_candidate_top_k,
+        max_chunks_per_source=max_chunks_per_source,
+        max_sources_per_domain=max_sources_per_domain,
+        near_duplicate_threshold=near_duplicate_threshold,
+        keep_neighbor_sentences=keep_neighbor_sentences,
     )
+    runtime_profile_name = runtime_resolution.runtime_profile
+    search_provider_name = runtime_resolution.search_provider
+    vector_config = runtime_resolution.vector_config
+    context_config = runtime_resolution.context_config
+    web_search_config = WebSearchConfig(
+        enabled=enable_web_search,
+        provider=search_provider_name,
+        max_search_results=max(1, max_search_results or _env_int("SEARCH_MAX_RESULTS", 3)),
+        max_pages_per_task=max(1, max_pages_per_task or _env_int("MAX_PAGES_PER_TASK", 4)),
+        max_content_chars=max(500, _env_int("WEB_MAX_CONTENT_CHARS", 8000)),
+        search_concurrency=max(1, min(concurrency, 4)),
+        fetch_timeout=max(1.0, _env_float("WEB_FETCH_TIMEOUT", 10.0)),
+        max_response_bytes=max(10_000, _env_int("WEB_MAX_RESPONSE_BYTES", 1_500_000)),
+        max_fetch_attempts_per_task=max(1, _env_int("WEB_MAX_FETCH_ATTEMPTS_PER_TASK", max_pages_per_task or 4)),
+        allow_raw_content_fallback=_env_bool("TAVILY_ALLOW_RAW_CONTENT_FALLBACK", False),
+    )
+    search_provider_instance = create_search_provider(search_provider_name) if enable_web_search else None
     retriever = create_retriever(vector_config) if enable_web_search and vector_config.enabled() else None
     web_fetcher = (
         WebPageFetcher(
@@ -104,170 +142,297 @@ async def run_pipeline(
         if enable_web_search
         else None
     )
-    planner = PlannerAgent(llm_client)
-    researcher = ResearcherAgent(
-        llm_client,
-        web_search_config=web_search_config,
-        search_provider=search_provider_instance,
-        web_fetcher=web_fetcher,
-        retriever=retriever,
-        run_id=run_id,
-        retrieval_config=vector_config,
-    )
-    synthesizer = SynthesizerAgent(llm_client)
-    red_agent = RedAgent(llm_client)
-    blue_agent = BlueAgent(llm_client)
-    evaluator_agent = EvaluatorAgent(llm_client)
-    knowledge_base = load_knowledge()
-    memory_store = MemoryStore(ROOT / "outputs" / "logs" / "memory.sqlite") if enable_memory else None
-
-    planned_tasks = planner.plan(question)
-    tasks = [ResearchTask.from_dict(item) for item in planned_tasks]
-    scheduler = DAGScheduler(
-        tasks=tasks,
-        task_executor=researcher,
-        question=question,
-        memory_store=memory_store,
-        knowledge_base=knowledge_base,
-        max_concurrency=concurrency,
-        timeout=_env_float("TASK_TIMEOUT_SECONDS", 60.0 if enable_web_search else 20.0),
-        max_retries=1,
-    )
     try:
-        completed_tasks = await scheduler.execute()
+        planner = PlannerAgent(llm_client)
+        researcher = ResearcherAgent(
+            llm_client,
+            web_search_config=web_search_config,
+            search_provider=search_provider_instance,
+            web_fetcher=web_fetcher,
+            retriever=retriever,
+            run_id=run_id,
+            retrieval_config=vector_config,
+            context_config=context_config,
+        )
+        synthesizer = SynthesizerAgent(llm_client, context_config=context_config)
+        red_agent = RedAgent(llm_client)
+        blue_agent = BlueAgent(llm_client)
+        evaluator_agent = EvaluatorAgent(llm_client)
+        knowledge_base = load_knowledge()
+        memory_store = MemoryStore(ROOT / "outputs" / "logs" / "memory.sqlite") if enable_memory else None
+
+        planned_tasks = planner.plan(question)
+        tasks = [ResearchTask.from_dict(item) for item in planned_tasks]
+        scheduler = DAGScheduler(
+            tasks=tasks,
+            task_executor=researcher,
+            question=question,
+            memory_store=memory_store,
+            knowledge_base=knowledge_base,
+            max_concurrency=concurrency,
+            timeout=_env_float("TASK_TIMEOUT_SECONDS", 60.0 if enable_web_search else 20.0),
+            max_retries=1,
+        )
+        try:
+            completed_tasks = await scheduler.execute()
+        finally:
+            if web_fetcher is not None:
+                await web_fetcher.aclose()
+        deduplicated_count = memory_store.deduplicate() if memory_store else 0
+        memory_conflicts = memory_store.detect_conflict() if memory_store else []
+        memories = memory_store.search_memory(question, top_k=10) if memory_store else []
+        task_results: list[dict[str, Any]] = [
+            {"task": task.to_dict(), "result": task.result or {}} for task in completed_tasks
+        ]
+        used_sources = CitationFormatter.sources_from_task_results(task_results)
+        web_sources = _collect_web_sources(task_results)
+        search_queries = _collect_search_queries(task_results)
+        fetch_statuses = _collect_fetch_statuses(task_results)
+        fetch_summary = _summarize_fetch_statuses(fetch_statuses)
+        retrieval_results = _collect_retrieval_results(task_results)
+        retrieval_traces = _collect_retrieval_traces(task_results)
+        vector_upserts = _collect_vector_upserts(task_results)
+        collection_info = _collect_collection_info(retriever)
+        retriever_info = _collect_retriever_info(retriever)
+
+        initial_report = await synthesizer.run(question, task_results, memories)
+        synthesized_task_results = getattr(synthesizer, "last_task_results", task_results) or task_results
+        used_sources = CitationFormatter.sources_from_task_results(synthesized_task_results)
+        synthesizer_context_package = (
+            synthesizer.last_context_package.to_dict() if getattr(synthesizer, "last_context_package", None) else {}
+        )
+        context_packages = _collect_context_packages(task_results, synthesizer_context_package)
+        context_summary = _summarize_context_packages(context_packages)
+        final_report = initial_report
+        red_reviews: list[dict[str, Any]] = []
+        blue_actions: list[dict[str, Any]] = []
+
+        if enable_red_blue:
+            for round_index in range(1, 3):
+                review = await red_agent.review(final_report, question)
+                red_reviews.append(review)
+                high_issues = [
+                    issue for issue in review.get("issues", []) if issue.get("severity") == "high"
+                ]
+                if not high_issues:
+                    break
+                repair_result = await blue_agent.repair(
+                    final_report,
+                    high_issues,
+                    question=question,
+                    round_index=round_index,
+                )
+                blue_actions.extend(repair_result.get("actions", []))
+                final_report = repair_result.get("revised_report", final_report)
+
+        allowed_source_ids = (
+            list(synthesizer_context_package.get("used_source_ids", []))
+            if synthesizer_context_package
+            else [str(source.get("source_id")) for source in used_sources if source.get("source_id")]
+        )
+        citation_validation = validate_report_citations_text(final_report, allowed_source_ids)
+        if citation_validation["illegal_citations"]:
+            final_report = strip_illegal_citations(final_report, citation_validation["illegal_citations"], used_sources)
+            citation_validation = validate_report_citations_text(final_report, allowed_source_ids)
+        used_sources = [source for source in used_sources if str(source.get("source_id")) in citation_validation["report_citations"]]
+        final_report = CitationFormatter.ensure_reference_section(_report_body(final_report), used_sources)
+        citation_validation = validate_report_citations_text(final_report, allowed_source_ids)
+
+        runtime_config = _runtime_config_dict(
+            runtime_profile=runtime_profile_name,
+            enable_web_search=enable_web_search,
+            search_provider_name=search_provider_name if enable_web_search else "disabled",
+            vector_config=vector_config,
+            context_config=context_config,
+        )
+
+        evaluation = await evaluator_agent.evaluate(final_report, question, red_reviews)
+        rule_metrics = compute_rule_metrics(final_report, red_reviews=red_reviews)
+        logs = {
+            "mode": "dag_scheduler",
+            "run_id": run_id,
+            "runtime_profile": runtime_profile_name,
+            "runtime_config": runtime_config,
+            "scheduler_logs": scheduler.logs,
+            "concurrency": concurrency,
+            "enable_red_blue": enable_red_blue,
+            "enable_memory": enable_memory,
+            "enable_web_search": enable_web_search,
+            "search_provider": search_provider_name if enable_web_search else "disabled",
+            "search_queries": search_queries,
+            "web_source_count": len(web_sources),
+            "used_source_count": len(used_sources),
+            "fetch_statuses": fetch_statuses,
+            "fetch_summary": fetch_summary,
+            "vector_store": vector_config.vector_store if enable_web_search else "none",
+            "retrieval_config": vector_config.to_safe_dict(),
+            "retriever_info": retriever_info,
+            "collection_info": collection_info,
+            "retrieval_results": retrieval_results,
+            "retrieval_traces": retrieval_traces,
+            "vector_upserts": vector_upserts,
+            "context_compression_enabled": context_config.enabled,
+            "context_config": context_config.to_dict(),
+            "context_packages": context_packages,
+            "context_summary": context_summary,
+            "citation_validation": citation_validation,
+            "memory_count": len(memories),
+            "deduplicated_memory_count": deduplicated_count,
+            "memory_conflicts": memory_conflicts,
+            "red_reviews": red_reviews,
+            "blue_actions": blue_actions,
+            "evaluation": evaluation,
+            "rule_metrics": rule_metrics,
+        }
+
+        output_paths: dict[str, Any] = {}
+        context_package_paths: list[str] = []
+        if save_outputs:
+            validation_paths = save_validation_outputs(
+                run_id=run_id,
+                question=question,
+                report=final_report,
+                runtime_config=runtime_config,
+                tasks=[task.to_dict() for task in completed_tasks],
+                task_results=task_results,
+                context_packages=context_packages,
+                context_summary=context_summary,
+                used_sources=used_sources,
+                web_sources=web_sources,
+                fetch_summary=fetch_summary,
+                fetch_statuses=fetch_statuses,
+                retrieval_results=retrieval_results,
+                retrieval_traces=retrieval_traces,
+                vector_upserts=vector_upserts,
+                collection_info=collection_info,
+                retriever_info=retriever_info,
+                citation_validation=citation_validation,
+                sample_limit=validation_sample_limit,
+            )
+            context_package_paths = validation_paths.get("context_packages", [])
+            output_paths = save_report_and_logs(
+                question=question,
+                report=final_report,
+                payload={
+                    "question": question,
+                    "run_id": run_id,
+                    "runtime_config": runtime_config,
+                    "tasks": _task_summary_rows(task_results),
+                    "evaluation": evaluation,
+                    "rule_metrics": rule_metrics,
+                    "used_sources": used_sources,
+                    "fetch_summary": fetch_summary,
+                    "context_summary": context_summary,
+                    "citation_validation": citation_validation,
+                    "collection_info": collection_info,
+                    "retriever_info": retriever_info,
+                    "validation_dir": validation_paths.get("validation_dir"),
+                },
+            )
+            output_paths.update(validation_paths)
+
+        response = {
+            "question": question,
+            "tasks": [task.to_dict() for task in completed_tasks],
+            "task_results": task_results,
+            "synthesized_task_results": synthesized_task_results,
+            "initial_report": initial_report,
+            "final_report": final_report,
+            "red_reviews": red_reviews,
+            "blue_actions": blue_actions,
+            "evaluation": evaluation,
+            "rule_metrics": rule_metrics,
+            "memories": memories,
+            "used_sources": used_sources,
+            "web_sources": web_sources,
+            "search_queries": search_queries,
+            "fetch_statuses": fetch_statuses,
+            "fetch_summary": fetch_summary,
+            "retrieval_results": retrieval_results,
+            "retrieval_traces": retrieval_traces,
+            "vector_upserts": vector_upserts,
+            "context_packages": context_packages,
+            "context_summary": context_summary,
+            "citation_validation": citation_validation,
+            "runtime_config": runtime_config,
+            "context_package_paths": context_package_paths,
+            "collection_info": collection_info,
+            "retriever_info": retriever_info,
+            "run_id": run_id,
+            "logs": logs,
+            "output_paths": output_paths,
+        }
+        return response
     finally:
         if web_fetcher is not None:
             await web_fetcher.aclose()
-    deduplicated_count = memory_store.deduplicate() if memory_store else 0
-    memory_conflicts = memory_store.detect_conflict() if memory_store else []
-    memories = memory_store.search_memory(question, top_k=10) if memory_store else []
-    task_results: list[dict[str, Any]] = [
-        {"task": task.to_dict(), "result": task.result or {}} for task in completed_tasks
-    ]
-    used_sources = CitationFormatter.sources_from_task_results(task_results)
-    web_sources = _collect_web_sources(task_results)
-    search_queries = _collect_search_queries(task_results)
-    fetch_statuses = _collect_fetch_statuses(task_results)
-    fetch_summary = _summarize_fetch_statuses(fetch_statuses)
-    retrieval_results = _collect_retrieval_results(task_results)
-    retrieval_traces = _collect_retrieval_traces(task_results)
-    vector_upserts = _collect_vector_upserts(task_results)
-    collection_info = _collect_collection_info(retriever)
-    retriever_info = _collect_retriever_info(retriever)
+        if retriever is not None:
+            retriever.close()
 
-    initial_report = await synthesizer.run(question, task_results, memories)
-    final_report = initial_report
-    red_reviews: list[dict[str, Any]] = []
-    blue_actions: list[dict[str, Any]] = []
+def _collect_context_packages(
+    task_results: list[dict[str, Any]],
+    synthesizer_context_package: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    packages: list[dict[str, Any]] = []
+    for item in task_results:
+        task = item.get("task", {}) if isinstance(item, dict) else {}
+        result = item.get("result", {}) if isinstance(item, dict) else {}
+        package = result.get("context_package") if isinstance(result, dict) else None
+        if isinstance(package, dict) and package:
+            row = dict(package)
+            row.setdefault("task_id", task.get("id"))
+            row.setdefault("mode", "researcher")
+            packages.append(row)
+    if synthesizer_context_package:
+        row = dict(synthesizer_context_package)
+        row["task_id"] = None
+        row["mode"] = "synthesizer"
+        packages.append(row)
+    return packages
 
-    if enable_red_blue:
-        for round_index in range(1, 3):
-            review = await red_agent.review(final_report, question)
-            red_reviews.append(review)
-            high_issues = [
-                issue for issue in review.get("issues", []) if issue.get("severity") == "high"
-            ]
-            if not high_issues:
-                break
-            repair_result = await blue_agent.repair(
-                final_report,
-                high_issues,
-                question=question,
-                round_index=round_index,
-            )
-            blue_actions.extend(repair_result.get("actions", []))
-            final_report = repair_result.get("revised_report", final_report)
 
-    evaluation = await evaluator_agent.evaluate(final_report, question, red_reviews)
-    rule_metrics = compute_rule_metrics(final_report, red_reviews=red_reviews)
-    logs = {
-        "mode": "dag_scheduler",
-        "run_id": run_id,
-        "scheduler_logs": scheduler.logs,
-        "concurrency": concurrency,
-        "enable_red_blue": enable_red_blue,
-        "enable_memory": enable_memory,
-        "enable_web_search": enable_web_search,
-        "search_provider": search_provider_name if enable_web_search else "disabled",
-        "search_queries": search_queries,
-        "web_source_count": len(web_sources),
-        "used_source_count": len(used_sources),
-        "fetch_statuses": fetch_statuses,
-        "fetch_summary": fetch_summary,
-        "vector_store": vector_config.vector_store if enable_web_search else "none",
-        "retrieval_config": vector_config.to_safe_dict(),
-        "retriever_info": retriever_info,
-        "collection_info": collection_info,
-        "retrieval_results": retrieval_results,
-        "retrieval_traces": retrieval_traces,
-        "vector_upserts": vector_upserts,
-        "memory_count": len(memories),
-        "deduplicated_memory_count": deduplicated_count,
-        "memory_conflicts": memory_conflicts,
-        "red_reviews": red_reviews,
-        "blue_actions": blue_actions,
-        "evaluation": evaluation,
-        "rule_metrics": rule_metrics,
+def _summarize_context_packages(context_packages: list[dict[str, Any]]) -> dict[str, Any]:
+    if not context_packages:
+        return {
+            "package_count": 0,
+            "selected_block_count": 0,
+            "selected_source_count": 0,
+            "original_token_count": 0,
+            "selected_token_count": 0,
+            "compression_ratio": 0.0,
+            "discarded_reasons": {},
+            "warnings": [],
+        }
+    discarded_reasons: dict[str, int] = {}
+    warnings: list[str] = []
+    original_tokens = 0
+    selected_tokens = 0
+    selected_blocks = 0
+    selected_sources: set[str] = set()
+    domains: set[str] = set()
+    for package in context_packages:
+        original_tokens += int(package.get("original_token_count") or 0)
+        selected_tokens += int(package.get("selected_token_count") or 0)
+        selected_blocks += int(package.get("selected_block_count") or 0)
+        selected_sources.update(str(item) for item in package.get("used_source_ids", []) if item)
+        for block in package.get("evidence_blocks", []):
+            if isinstance(block, dict) and block.get("domain"):
+                domains.add(str(block["domain"]))
+        for reason, count in dict(package.get("discarded_reasons") or {}).items():
+            discarded_reasons[str(reason)] = discarded_reasons.get(str(reason), 0) + int(count or 0)
+        warnings.extend(str(item) for item in package.get("warnings", []) if item)
+    ratio = float(selected_tokens) / float(original_tokens) if original_tokens else 0.0
+    return {
+        "package_count": len(context_packages),
+        "selected_block_count": selected_blocks,
+        "selected_source_count": len(selected_sources),
+        "distinct_domain_count": len(domains),
+        "original_token_count": original_tokens,
+        "selected_token_count": selected_tokens,
+        "compression_ratio": round(ratio, 4),
+        "discarded_reasons": discarded_reasons,
+        "warnings": warnings,
     }
-
-    output_paths = {}
-    if save_outputs:
-        output_paths = save_report_and_logs(
-            question=question,
-            report=final_report,
-            payload={
-                "question": question,
-                "tasks": [task.to_dict() for task in completed_tasks],
-                "task_results": task_results,
-                "initial_report": initial_report,
-                "final_report": final_report,
-                "red_reviews": red_reviews,
-                "blue_actions": blue_actions,
-                "evaluation": evaluation,
-                "rule_metrics": rule_metrics,
-                "memories": memories,
-                "used_sources": used_sources,
-                "web_sources": web_sources,
-                "search_queries": search_queries,
-                "fetch_statuses": fetch_statuses,
-                "fetch_summary": fetch_summary,
-                "retrieval_results": retrieval_results,
-                "retrieval_traces": retrieval_traces,
-                "vector_upserts": vector_upserts,
-                "collection_info": collection_info,
-                "retriever_info": retriever_info,
-                "logs": logs,
-            },
-        )
-
-    response = {
-        "question": question,
-        "tasks": [task.to_dict() for task in completed_tasks],
-        "task_results": task_results,
-        "initial_report": initial_report,
-        "final_report": final_report,
-        "red_reviews": red_reviews,
-        "blue_actions": blue_actions,
-        "evaluation": evaluation,
-        "rule_metrics": rule_metrics,
-        "memories": memories,
-        "used_sources": used_sources,
-        "web_sources": web_sources,
-        "search_queries": search_queries,
-        "fetch_statuses": fetch_statuses,
-        "fetch_summary": fetch_summary,
-        "retrieval_results": retrieval_results,
-        "retrieval_traces": retrieval_traces,
-        "vector_upserts": vector_upserts,
-        "collection_info": collection_info,
-        "retriever_info": retriever_info,
-        "run_id": run_id,
-        "logs": logs,
-        "output_paths": output_paths,
-    }
-    if retriever is not None:
-        retriever.close()
-    return response
 
 def _collect_retriever_info(retriever: Any | None) -> dict[str, Any]:
     if retriever is None:
@@ -426,6 +591,341 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+
+CITATION_RE = re.compile(r"\[(S\d+)\]")
+REFERENCE_HEADING_RE = re.compile(r"\n##\s+(参考来源|Sources|References)\n", re.IGNORECASE)
+
+
+def _runtime_config_dict(
+    *,
+    runtime_profile: str,
+    enable_web_search: bool,
+    search_provider_name: str,
+    vector_config: VectorRetrievalConfig,
+    context_config: ContextConfig,
+) -> dict[str, Any]:
+    return {
+        "runtime_profile": runtime_profile,
+        "enable_web_search": enable_web_search,
+        "search_provider": search_provider_name,
+        "vector_store": vector_config.vector_store if enable_web_search else "none",
+        "qdrant_mode": vector_config.qdrant_mode,
+        "qdrant_url": vector_config.qdrant_url,
+        "qdrant_collection": vector_config.qdrant_collection,
+        "sparse_backend": vector_config.sparse_backend,
+        "bm25_model": vector_config.bm25_model,
+        "bm25_tokenizer": vector_config.bm25_tokenizer,
+        "retrieval_mode": vector_config.retrieval_mode,
+        "fusion_backend": f"qdrant_fusion_query_{vector_config.hybrid_fusion}"
+        if vector_config.sparse_backend == "qdrant_bm25"
+        else "python_rrf",
+        "dense_top_n": vector_config.dense_top_n,
+        "sparse_top_n": vector_config.sparse_top_n,
+        "final_top_k": vector_config.final_top_k,
+        "embedding_model": vector_config.embedding_model,
+        "context_compression_enabled": context_config.enabled,
+        "context_candidate_top_k": context_config.candidate_top_k,
+        "researcher_context_budget": context_config.researcher_context_budget,
+        "synthesizer_context_budget": context_config.synthesizer_context_budget,
+        "max_chunks_per_source": context_config.max_chunks_per_source,
+        "max_sources_per_domain": context_config.max_sources_per_domain,
+        "near_duplicate_threshold": context_config.near_duplicate_threshold,
+    }
+
+
+def _split_reference_section(report: str) -> tuple[str, str]:
+    match = REFERENCE_HEADING_RE.search(report or "")
+    if not match:
+        return (report or "").strip(), ""
+    return (report[: match.start()].strip(), report[match.start() :].strip())
+
+
+def _report_body(report: str) -> str:
+    return _split_reference_section(report)[0]
+
+
+def _extract_report_citations(report: str) -> list[str]:
+    body = _report_body(report)
+    found = CITATION_RE.findall(body)
+    return sorted(set(found), key=_source_sort_key)
+
+
+def validate_report_citations_text(report: str, allowed_source_ids: list[str]) -> dict[str, Any]:
+    allowed = sorted({str(source_id) for source_id in allowed_source_ids if source_id}, key=_source_sort_key)
+    report_ids = _extract_report_citations(report)
+    illegal = [source_id for source_id in report_ids if source_id not in allowed]
+    return {
+        "report_citations": report_ids,
+        "synthesizer_used_source_ids": allowed,
+        "illegal_citations": illegal,
+        "citation_validation_passed": not illegal,
+    }
+
+
+def strip_illegal_citations(report: str, illegal_citations: list[str], sources: list[dict[str, Any]]) -> str:
+    body = _report_body(report)
+    for source_id in illegal_citations:
+        body = re.sub(rf"\s*\[{re.escape(source_id)}\]", "", body)
+    legal_sources = [source for source in sources if str(source.get("source_id")) not in set(illegal_citations)]
+    return CitationFormatter.ensure_reference_section(body, legal_sources)
+
+
+def save_validation_outputs(
+    *,
+    run_id: str,
+    question: str,
+    report: str,
+    runtime_config: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    task_results: list[dict[str, Any]],
+    context_packages: list[dict[str, Any]],
+    context_summary: dict[str, Any],
+    used_sources: list[dict[str, Any]],
+    web_sources: list[dict[str, Any]],
+    fetch_summary: dict[str, Any],
+    fetch_statuses: list[dict[str, Any]],
+    retrieval_results: list[dict[str, Any]],
+    retrieval_traces: list[dict[str, Any]],
+    vector_upserts: list[dict[str, Any]],
+    collection_info: dict[str, Any],
+    retriever_info: dict[str, Any],
+    citation_validation: dict[str, Any],
+    sample_limit: int = 20,
+) -> dict[str, Any]:
+    validation_dir = ROOT / "outputs" / "validation" / run_id
+    tasks_dir = validation_dir / "tasks"
+    debug_dir = validation_dir / "debug"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    debug_dir.mkdir(parents=True, exist_ok=True)
+
+    compact_packages = [_compact_context_package(package, sample_limit=sample_limit) for package in context_packages]
+    context_paths: list[str] = []
+    for package in compact_packages:
+        task_id = str(package.get("task_id") or "synthesizer")
+        mode = str(package.get("mode") or "context")
+        path = tasks_dir / f"{task_id}_{mode}_context_package.json"
+        path.write_text(json.dumps(package, ensure_ascii=False, indent=2), encoding="utf-8")
+        context_paths.append(str(path))
+
+    discarded_samples = _discarded_samples(context_packages, sample_limit=sample_limit)
+    protected_examples = _protected_fact_examples(context_packages, limit=10)
+    real_web_source_count, mock_source_count = _source_origin_counts(web_sources)
+    point_count = int(collection_info.get("points_count") or 0) if collection_info else 0
+
+    run_summary = {
+        "run_id": run_id,
+        "question": question,
+        "qdrant_collection": runtime_config.get("qdrant_collection"),
+        "point_count": point_count,
+        "real_web_source_count": real_web_source_count,
+        "mock_source_count": mock_source_count,
+        "fetch_summary": fetch_summary,
+        "task_count": len(tasks),
+        "tasks": _task_summary_rows(task_results),
+        "context_summary": context_summary,
+        "protected_fact_examples": protected_examples,
+        "discarded_reasons": context_summary.get("discarded_reasons", {}),
+        "discarded_sample_counts": {reason: len(items) for reason, items in discarded_samples.items()},
+        "report_citations": citation_validation.get("report_citations", []),
+        "synthesizer_used_source_ids": citation_validation.get("synthesizer_used_source_ids", []),
+        "illegal_citations": citation_validation.get("illegal_citations", []),
+        "citation_validation_passed": citation_validation.get("citation_validation_passed", False),
+    }
+    retrieval_summary = {
+        "retrieval_result_count": len(retrieval_results),
+        "retrieval_results": [_compact_retrieval_result(item) for item in retrieval_results],
+        "retrieval_traces": [_compact_retrieval_trace(item) for item in retrieval_traces],
+        "vector_upserts": vector_upserts,
+        "collection_info": collection_info,
+        "retriever_info": retriever_info,
+    }
+    sources_payload = {
+        "used_sources": used_sources,
+        "web_sources": web_sources,
+        "fetch_statuses": fetch_statuses,
+    }
+
+    (validation_dir / "runtime_config.json").write_text(
+        json.dumps(runtime_config, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (validation_dir / "run_summary.json").write_text(
+        json.dumps(run_summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (validation_dir / "report.md").write_text(report, encoding="utf-8")
+    (validation_dir / "sources.json").write_text(
+        json.dumps(sources_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (validation_dir / "retrieval_summary.json").write_text(
+        json.dumps(retrieval_summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (validation_dir / "citation_validation.json").write_text(
+        json.dumps(citation_validation, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (debug_dir / "discarded_samples.json").write_text(
+        json.dumps(discarded_samples, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return {
+        "validation_dir": str(validation_dir),
+        "runtime_config": str(validation_dir / "runtime_config.json"),
+        "run_summary": str(validation_dir / "run_summary.json"),
+        "validation_report": str(validation_dir / "report.md"),
+        "sources": str(validation_dir / "sources.json"),
+        "retrieval_summary": str(validation_dir / "retrieval_summary.json"),
+        "citation_validation": str(validation_dir / "citation_validation.json"),
+        "discarded_samples": str(debug_dir / "discarded_samples.json"),
+        "context_packages": context_paths,
+    }
+
+
+def _compact_context_package(package: dict[str, Any], *, sample_limit: int) -> dict[str, Any]:
+    compact = dict(package)
+    compact["evidence_blocks"] = [_compact_evidence_block(block) for block in package.get("evidence_blocks", [])]
+    compact["discarded_items"] = _sample_records_by_reason(package.get("discarded_items", []), sample_limit)
+    compact["discarded_sample_limited"] = len(compact["discarded_items"]) < len(package.get("discarded_items", []))
+    return compact
+
+
+def _compact_evidence_block(block: Any) -> dict[str, Any]:
+    if not isinstance(block, dict):
+        return {}
+    row = dict(block)
+    original = str(row.get("original_text") or "")
+    if len(original) > 1200:
+        row["original_text"] = original[:1200] + "..."
+        row["original_text_truncated"] = True
+    else:
+        row["original_text_truncated"] = False
+    return row
+
+
+def _sample_records_by_reason(records: list[Any], sample_limit: int) -> list[dict[str, Any]]:
+    sampled: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        reason = str(record.get("reason") or "unknown")
+        counts[reason] = counts.get(reason, 0) + 1
+        if counts[reason] <= sample_limit:
+            sampled.append(record)
+    return sampled
+
+
+def _discarded_samples(context_packages: list[dict[str, Any]], *, sample_limit: int) -> dict[str, list[dict[str, Any]]]:
+    samples: dict[str, list[dict[str, Any]]] = {}
+    for package in context_packages:
+        for record in package.get("discarded_items", []):
+            if not isinstance(record, dict):
+                continue
+            reason = str(record.get("reason") or "unknown")
+            bucket = samples.setdefault(reason, [])
+            if len(bucket) < sample_limit:
+                bucket.append(record)
+    return samples
+
+
+def _protected_fact_examples(context_packages: list[dict[str, Any]], *, limit: int) -> list[dict[str, Any]]:
+    examples: list[dict[str, Any]] = []
+    for package in context_packages:
+        for block in package.get("evidence_blocks", []):
+            if not isinstance(block, dict):
+                continue
+            for fact in block.get("protected_facts", []):
+                examples.append(
+                    {
+                        "source_id": block.get("source_id"),
+                        "chunk_id": block.get("chunk_id"),
+                        "fact": fact,
+                    }
+                )
+                if len(examples) >= limit:
+                    return examples
+    return examples
+
+
+def _source_origin_counts(sources: list[dict[str, Any]]) -> tuple[int, int]:
+    mock_count = 0
+    real_count = 0
+    for source in sources:
+        provider = str(source.get("provider") or "").lower()
+        url = str(source.get("url") or "").lower()
+        if provider == "mock" or "mock.local" in url:
+            mock_count += 1
+        else:
+            real_count += 1
+    return real_count, mock_count
+
+
+def _task_summary_rows(task_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in task_results:
+        task = item.get("task", {}) if isinstance(item, dict) else {}
+        result = item.get("result", {}) if isinstance(item, dict) else {}
+        package = result.get("context_package", {}) if isinstance(result, dict) else {}
+        rows.append(
+            {
+                "task_id": task.get("id"),
+                "title": task.get("title"),
+                "status": task.get("status"),
+                "retry_count": task.get("retry_count"),
+                "original_candidate_count": package.get("original_candidate_count", 0),
+                "retrieved_candidate_count": package.get("retrieved_candidate_count", package.get("original_candidate_count", 0)),
+                "valid_candidate_count": package.get("valid_candidate_count", 0),
+                "deduplicated_candidate_count": package.get("deduplicated_candidate_count", 0),
+                "selected_block_count": package.get("selected_block_count", 0),
+                "selected_token_count": package.get("selected_token_count", 0),
+                "compression_ratio": package.get("compression_ratio", 0.0),
+                "used_source_ids": package.get("used_source_ids", []),
+                "used_chunk_ids": package.get("used_chunk_ids", []),
+                "evidence_insufficient": package.get("evidence_insufficient", False),
+                "discarded_reasons": package.get("discarded_reasons", {}),
+            }
+        )
+    return rows
+
+
+def _compact_retrieval_result(item: dict[str, Any]) -> dict[str, Any]:
+    row = dict(item)
+    text = str(row.get("text") or "")
+    if len(text) > 500:
+        row["text"] = text[:500] + "..."
+        row["text_truncated"] = True
+    payload = row.get("payload")
+    if isinstance(payload, dict) and len(str(payload.get("text") or "")) > 500:
+        payload = dict(payload)
+        payload["text"] = str(payload.get("text") or "")[:500] + "..."
+        row["payload"] = payload
+    return row
+
+
+def _compact_retrieval_trace(item: dict[str, Any]) -> dict[str, Any]:
+    row = dict(item)
+    for key in ("dense_rankings", "bm25_rankings", "rrf_rankings", "final_rankings"):
+        values = row.get(key)
+        if isinstance(values, list):
+            row[key] = [_compact_retrieval_result(value) for value in values[:20] if isinstance(value, dict)]
+    return row
+
+def save_context_packages(
+    *,
+    run_id: str,
+    question: str,
+    context_packages: list[dict[str, Any]],
+) -> list[str]:
+    if not context_packages:
+        return []
+    slug = _safe_slug(question)
+    context_dir = ROOT / "outputs" / "logs" / "context_packages"
+    context_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
+    for index, package in enumerate(context_packages, start=1):
+        mode = str(package.get("mode") or "context")
+        task_id = str(package.get("task_id") or "synthesizer")
+        path = context_dir / f"{run_id}_{slug}_{index:02d}_{mode}_{task_id}.json"
+        path.write_text(json.dumps(package, ensure_ascii=False, indent=2), encoding="utf-8")
+        paths.append(str(path))
+    return paths
+
 def save_report_and_logs(question: str, report: str, payload: dict[str, Any]) -> dict[str, str]:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = _safe_slug(question)
@@ -445,6 +945,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run DeepResearch-Agent from CLI.")
     parser.add_argument("--question", required=True, help="Research question")
     parser.add_argument("--provider", default="mock", choices=["mock", "openai", "deepseek"])
+    parser.add_argument(
+        "--runtime-profile",
+        default=None,
+        choices=RUNTIME_PROFILE_NAMES,
+        help="Apply a predefined runtime profile before explicit CLI overrides.",
+    )
     parser.add_argument("--concurrency", default=3, type=int)
     parser.add_argument("--enable-web-search", action="store_true", help="Enable web search and page fetching")
     parser.add_argument("--search-provider", default=None, choices=["mock", "tavily"])
@@ -464,6 +970,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sparse-top-n", default=None, type=int)
     parser.add_argument("--final-top-k", default=None, type=int)
     parser.add_argument("--enable-reranker", action="store_true", default=None)
+    context_group = parser.add_mutually_exclusive_group()
+    context_group.add_argument(
+        "--enable-context-compression",
+        dest="enable_context_compression",
+        action="store_true",
+        default=None,
+        help="Enable query-aware context compression before agent prompts.",
+    )
+    context_group.add_argument(
+        "--disable-context-compression",
+        dest="enable_context_compression",
+        action="store_false",
+        help="Disable query-aware context compression and use legacy evidence formatting.",
+    )
+    parser.add_argument("--researcher-context-budget", default=None, type=int)
+    parser.add_argument("--synthesizer-context-budget", default=None, type=int)
+    parser.add_argument("--context-candidate-top-k", default=None, type=int)
+    parser.add_argument("--max-chunks-per-source", default=None, type=int)
+    parser.add_argument("--max-sources-per-domain", default=None, type=int)
+    parser.add_argument("--near-duplicate-threshold", default=None, type=float)
+    parser.add_argument("--keep-neighbor-sentences", action="store_true", default=None)
     return parser.parse_args()
 
 
@@ -492,6 +1019,15 @@ def main() -> None:
             sparse_top_n=args.sparse_top_n,
             final_top_k=args.final_top_k,
             enable_reranker=args.enable_reranker,
+            enable_context_compression=args.enable_context_compression,
+            researcher_context_budget=args.researcher_context_budget,
+            synthesizer_context_budget=args.synthesizer_context_budget,
+            context_candidate_top_k=args.context_candidate_top_k,
+            max_chunks_per_source=args.max_chunks_per_source,
+            max_sources_per_domain=args.max_sources_per_domain,
+            near_duplicate_threshold=args.near_duplicate_threshold,
+            keep_neighbor_sentences=args.keep_neighbor_sentences,
+            runtime_profile=args.runtime_profile,
             save_outputs=True,
         )
     )
@@ -524,6 +1060,17 @@ def main() -> None:
             f"retrieved={len(result.get('retrieval_results', []))}, "
             f"reranker_skipped={retriever_info.get('reranker_skipped')}, "
             f"reranker_kind={retriever_info.get('reranker_kind')}"
+        )
+    context_summary = result.get("context_summary") or {}
+    if context_summary.get("package_count", 0):
+        print(
+            "Context summary: "
+            f"packages={context_summary.get('package_count', 0)}, "
+            f"blocks={context_summary.get('selected_block_count', 0)}, "
+            f"sources={context_summary.get('selected_source_count', 0)}, "
+            f"tokens={context_summary.get('selected_token_count', 0)}/"
+            f"{context_summary.get('original_token_count', 0)}, "
+            f"compression_ratio={context_summary.get('compression_ratio', 0.0)}"
         )
     print(f"Report saved to: {result['output_paths'].get('report')}")
     print(f"Log saved to: {result['output_paths'].get('log')}")

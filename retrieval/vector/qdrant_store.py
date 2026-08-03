@@ -1,8 +1,12 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
+import time
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -23,6 +27,7 @@ logger = logging.getLogger(__name__)
 DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "bm25"
 COLLECTION_SCHEMA_VERSION = 2
+LOCAL_QDRANT_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 
 class VectorStore(Protocol):
@@ -94,6 +99,7 @@ class QdrantVectorStore:
         self.client = client or self._create_client(config)
         self._embedding_cache: dict[str, list[float]] = {}
         self._lock = threading.RLock()
+        self._closed = False
         self._revision = 0
         self._ensure_collection()
 
@@ -104,6 +110,8 @@ class QdrantVectorStore:
             return QdrantClient(path=config.qdrant_path)
         if not config.qdrant_url:
             raise ValueError("QDRANT_URL is required when QDRANT_MODE=server.")
+        _ensure_qdrant_no_proxy(config.qdrant_url)
+        _qdrant_preflight(config.qdrant_url)
         return QdrantClient(
             url=config.qdrant_url,
             api_key=config.qdrant_api_key or None,
@@ -216,19 +224,17 @@ class QdrantVectorStore:
         source_type: str = "web",
     ) -> UpsertResult:
         points: list[models.PointStruct] = []
-        payload_updates: list[tuple[str, dict[str, Any]]] = []
         new_items: list[tuple[str, str, str, dict[str, Any]]] = []
-        seen_hashes: set[str] = set()
+        seen_point_ids: set[str] = set()
         sources = sources or {}
-        run_task_key = _run_task_key(run_id, task_id)
 
         with self._lock:
             for chunk in chunks:
                 content_hash = _hash_text(chunk.text)
-                if content_hash in seen_hashes:
+                point_id = _point_id(content_hash, run_id, task_id)
+                if point_id in seen_point_ids:
                     continue
-                seen_hashes.add(content_hash)
-                point_id = _point_id(content_hash)
+                seen_point_ids.add(point_id)
                 chunk_payload = self._payload_for_chunk(
                     chunk,
                     run_id=run_id,
@@ -237,14 +243,12 @@ class QdrantVectorStore:
                     memory_type=memory_type,
                     source_type=source_type,
                     content_hash=content_hash,
+                    point_id=point_id,
                 )
+                _validate_payload_schema(chunk_payload, point_id=point_id, collection=self.collection_name)
                 existing = self._get_existing_payload(point_id)
                 if existing is None:
                     new_items.append((point_id, chunk.text, content_hash, chunk_payload))
-                else:
-                    merged = _merge_payload(existing, chunk_payload, run_task_key)
-                    if merged != existing:
-                        payload_updates.append((point_id, merged))
 
             vectors_by_hash = self._embed_texts([(content_hash, text) for _, text, content_hash, _ in new_items])
             for point_id, text, content_hash, payload in new_items:
@@ -255,14 +259,6 @@ class QdrantVectorStore:
 
             if points:
                 self.client.upsert(self.collection_name, points=points, wait=True)
-            for point_id, payload in payload_updates:
-                self.client.set_payload(
-                    collection_name=self.collection_name,
-                    payload=payload,
-                    points=[point_id],
-                    wait=True,
-                )
-            if points or payload_updates:
                 self._revision += 1
 
         return UpsertResult(
@@ -291,10 +287,11 @@ class QdrantVectorStore:
                 with_payload=True,
             )
         hits: list[RetrievalHit] = []
-        for point in response.points:
+        for rank, point in enumerate(response.points, start=1):
             payload = dict(point.payload or {})
-            hit = _hit_from_payload(str(point.id), payload, search_filter)
+            hit = _hit_from_payload(str(point.id), payload, search_filter, collection=self.collection_name)
             hit.dense_score = float(point.score)
+            hit.dense_rank = rank
             hits.append(hit)
         return hits
 
@@ -320,7 +317,7 @@ class QdrantVectorStore:
         hits: list[RetrievalHit] = []
         for rank, point in enumerate(response.points, start=1):
             payload = dict(point.payload or {})
-            hit = _hit_from_payload(str(point.id), payload, search_filter)
+            hit = _hit_from_payload(str(point.id), payload, search_filter, collection=self.collection_name)
             hit.sparse_score = float(point.score)
             hit.sparse_rank = rank
             hit.stages.append("sparse:qdrant_bm25")
@@ -368,7 +365,7 @@ class QdrantVectorStore:
         hits: list[RetrievalHit] = []
         for rank, point in enumerate(response.points, start=1):
             payload = dict(point.payload or {})
-            hit = _hit_from_payload(str(point.id), payload, search_filter)
+            hit = _hit_from_payload(str(point.id), payload, search_filter, collection=self.collection_name)
             hit.rrf_score = float(point.score)
             hit.final_rank = rank
             hit.stages.append("qdrant:fusion_rrf")
@@ -391,7 +388,7 @@ class QdrantVectorStore:
                 )
                 for record in records:
                     payload = dict(record.payload or {})
-                    hits.append(_hit_from_payload(str(record.id), payload, search_filter))
+                    hits.append(_hit_from_payload(str(record.id), payload, search_filter, collection=self.collection_name))
                 if offset is None:
                     break
         return hits
@@ -405,29 +402,13 @@ class QdrantVectorStore:
                 with_payload=True,
                 with_vectors=False,
             )
-            delete_ids: list[str] = []
-            payload_updates: list[tuple[str, dict[str, Any]]] = []
-            for record in records:
-                payload = dict(record.payload or {})
-                updated = _remove_run_from_payload(payload, run_id)
-                if updated is None:
-                    delete_ids.append(str(record.id))
-                else:
-                    payload_updates.append((str(record.id), updated))
+            delete_ids = [str(record.id) for record in records]
             if delete_ids:
                 self.client.delete(
                     collection_name=self.collection_name,
                     points_selector=models.PointIdsList(points=delete_ids),
                     wait=True,
                 )
-            for point_id, payload in payload_updates:
-                self.client.set_payload(
-                    collection_name=self.collection_name,
-                    payload=payload,
-                    points=[point_id],
-                    wait=True,
-                )
-            if delete_ids or payload_updates:
                 self._revision += 1
 
     @property
@@ -435,10 +416,13 @@ class QdrantVectorStore:
         return self.config.sparse_backend == "qdrant_bm25"
 
     def close(self) -> None:
-        close = getattr(self.client, "close", None)
-        if close:
-            with self._lock:
+        with self._lock:
+            if self._closed:
+                return
+            close = getattr(self.client, "close", None)
+            if close:
                 close()
+            self._closed = True
 
     def _get_existing_payload(self, point_id: str) -> dict[str, Any] | None:
         records = self.client.retrieve(
@@ -489,25 +473,21 @@ class QdrantVectorStore:
         memory_type: str,
         source_type: str,
         content_hash: str,
+        point_id: str,
     ) -> dict[str, Any]:
+        if not run_id or not task_id:
+            raise ValueError("run_id and task_id are required for task-isolated evidence points.")
+        if not chunk.source_id or not chunk.chunk_id or not chunk.text.strip():
+            raise ValueError("EvidenceChunk must have non-empty source_id, chunk_id, and text.")
         url = chunk.url
         domain = source.domain if source else domain_from_url(url)
         run_task_key = _run_task_key(run_id, task_id)
-        run_meta = {
-            "source_id": chunk.source_id,
-            "chunk_id": chunk.chunk_id,
-            "source_url": url,
-            "source_title": chunk.title,
-            "published_at": chunk.published_at,
-            "retrieved_at": chunk.retrieved_at,
-            "position": chunk.position,
-            "domain": domain,
-        }
         return {
-            "run_id": [run_id],
-            "task_id": [task_id],
-            "run_task_key": [run_task_key],
-            "run_task_payloads": {run_task_key: run_meta},
+            "point_id": point_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "run_task_key": run_task_key,
+            "run_task_keys": [run_task_key],
             "source_id": chunk.source_id,
             "chunk_id": chunk.chunk_id,
             "memory_type": memory_type,
@@ -546,104 +526,124 @@ def _build_filter(filters: dict[str, Any] | None) -> models.Filter | None:
         if value is None:
             continue
         if isinstance(value, (list, tuple, set)):
-            conditions.append(
-                models.FieldCondition(key=key, match=models.MatchAny(any=list(value)))
-            )
+            conditions.append(models.FieldCondition(key=key, match=models.MatchAny(any=list(value))))
         else:
-            conditions.append(
-                models.FieldCondition(key=key, match=models.MatchValue(value=value))
-            )
+            conditions.append(models.FieldCondition(key=key, match=models.MatchValue(value=value)))
     if not conditions:
         return None
     return models.Filter(must=conditions)
 
 
-def _hit_from_payload(point_id: str, payload: dict[str, Any], filters: dict[str, Any] | None = None) -> RetrievalHit:
-    meta = _metadata_for_filters(payload, filters)
+def _hit_from_payload(
+    point_id: str,
+    payload: dict[str, Any],
+    filters: dict[str, Any] | None = None,
+    *,
+    collection: str = "",
+) -> RetrievalHit:
+    _validate_payload_schema(payload, point_id=point_id, collection=collection, filters=filters)
     chunk = EvidenceChunk(
-        chunk_id=str(meta.get("chunk_id") or payload.get("chunk_id") or point_id),
-        source_id=str(meta.get("source_id") or payload.get("source_id") or ""),
-        text=str(payload.get("text") or ""),
-        position=int(meta.get("position") or payload.get("position") or 0),
-        title=str(meta.get("source_title") or payload.get("source_title") or ""),
-        url=str(meta.get("source_url") or payload.get("source_url") or ""),
-        published_at=meta.get("published_at", payload.get("published_at")),
-        retrieved_at=str(meta.get("retrieved_at") or payload.get("retrieved_at") or ""),
+        chunk_id=str(payload["chunk_id"]),
+        source_id=str(payload["source_id"]),
+        text=str(payload["text"]),
+        position=int(payload.get("position") or 0),
+        title=str(payload["source_title"]),
+        url=str(payload["source_url"]),
+        published_at=payload.get("published_at"),
+        retrieved_at=str(payload["retrieved_at"]),
     )
-    hit_payload = dict(payload)
-    hit_payload.update({key: value for key, value in meta.items() if value is not None})
-    return RetrievalHit(chunk=chunk, payload=hit_payload, point_id=point_id)
+    return RetrievalHit(chunk=chunk, payload=dict(payload), point_id=point_id)
 
 
-def _metadata_for_filters(payload: dict[str, Any], filters: dict[str, Any] | None) -> dict[str, Any]:
-    run_task_payloads = payload.get("run_task_payloads")
-    if not isinstance(run_task_payloads, dict):
-        return {}
-    key = None
-    if filters:
-        requested = filters.get("run_task_key")
-        if isinstance(requested, str):
-            key = requested
-    if key and isinstance(run_task_payloads.get(key), dict):
-        return dict(run_task_payloads[key])
-    for value in run_task_payloads.values():
-        if isinstance(value, dict):
-            return dict(value)
-    return {}
+def _validate_payload_schema(
+    payload: dict[str, Any],
+    *,
+    point_id: str,
+    collection: str,
+    filters: dict[str, Any] | None = None,
+) -> None:
+    required = [
+        "source_id",
+        "chunk_id",
+        "source_url",
+        "source_title",
+        "content_hash",
+        "memory_type",
+        "run_id",
+        "task_id",
+        "run_task_key",
+        "text",
+        "retrieved_at",
+    ]
+    missing = [field for field in required if not payload.get(field)]
+    expected_run_id = filters.get("run_id") if filters else None
+    expected_task_id = filters.get("task_id") if filters else None
+    expected_run_task_key = filters.get("run_task_key") if filters else None
+    if expected_run_id and payload.get("run_id") != expected_run_id:
+        missing.append(f"run_id_mismatch:{payload.get('run_id')}!={expected_run_id}")
+    if expected_task_id and payload.get("task_id") != expected_task_id:
+        missing.append(f"task_id_mismatch:{payload.get('task_id')}!={expected_task_id}")
+    if expected_run_task_key and payload.get("run_task_key") != expected_run_task_key:
+        missing.append(f"run_task_key_mismatch:{payload.get('run_task_key')}!={expected_run_task_key}")
+    if missing:
+        raise ValueError(
+            "Invalid Qdrant payload "
+            f"missing_fields={missing} point_id={point_id!r} collection={collection!r} "
+            f"payload_keys={sorted(payload.keys())} task_id={payload.get('task_id')!r} "
+            f"run_id={payload.get('run_id')!r}"
+        )
 
 
-def _merge_payload(existing: dict[str, Any], incoming: dict[str, Any], run_task_key: str) -> dict[str, Any]:
-    merged = dict(existing)
-    merged["run_id"] = _unique_list([*_as_list(existing.get("run_id")), *_as_list(incoming.get("run_id"))])
-    merged["task_id"] = _unique_list([*_as_list(existing.get("task_id")), *_as_list(incoming.get("task_id"))])
-    merged["run_task_key"] = _unique_list(
-        [*_as_list(existing.get("run_task_key")), *_as_list(incoming.get("run_task_key"))]
-    )
-    payloads = dict(existing.get("run_task_payloads") or {})
-    payloads.update(incoming.get("run_task_payloads") or {})
-    merged["run_task_payloads"] = payloads
-    if run_task_key in payloads:
-        meta = payloads[run_task_key]
-        merged.update({key: value for key, value in meta.items() if value is not None})
-    return merged
+def _ensure_qdrant_no_proxy(qdrant_url: str) -> None:
+    if not _is_local_qdrant_url(qdrant_url):
+        return
+    for env_name in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(env_name, "")
+        values = [item.strip() for item in current.split(",") if item.strip()]
+        lowered = {item.lower() for item in values}
+        for host in sorted(LOCAL_QDRANT_HOSTS):
+            if host.lower() not in lowered:
+                values.append(host)
+        os.environ[env_name] = ",".join(values)
 
 
-def _remove_run_from_payload(payload: dict[str, Any], run_id: str) -> dict[str, Any] | None:
-    payloads = dict(payload.get("run_task_payloads") or {})
-    for key in list(payloads):
-        if key.startswith(f"{run_id}::"):
-            payloads.pop(key, None)
-    if not payloads:
-        return None
-    remaining_keys = sorted(payloads)
-    updated = dict(payload)
-    updated["run_task_payloads"] = payloads
-    updated["run_task_key"] = remaining_keys
-    updated["run_id"] = _unique_list(key.split("::", 1)[0] for key in remaining_keys)
-    updated["task_id"] = _unique_list(key.split("::", 1)[1] for key in remaining_keys if "::" in key)
-    first_meta = payloads[remaining_keys[0]]
-    if isinstance(first_meta, dict):
-        updated.update({key: value for key, value in first_meta.items() if value is not None})
-    return updated
+def _qdrant_preflight(qdrant_url: str) -> dict[str, Any]:
+    url = qdrant_url.rstrip("/") + "/healthz"
+    started = time.perf_counter()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, headers={"User-Agent": "AgenticResearchWorkflow/0.1"})
+    try:
+        with opener.open(request, timeout=5) as response:
+            status = int(response.status)
+            elapsed = round(time.perf_counter() - started, 4)
+            if status != 200:
+                raise RuntimeError(
+                    f"Qdrant healthcheck_failed url={url!r} status={status} elapsed_seconds={elapsed}"
+                )
+            logger.info("Qdrant preflight ok url=%s status=%s elapsed_seconds=%.4f", url, status, elapsed)
+            return {"status": status, "elapsed_seconds": elapsed, "error_type": None}
+    except urllib.error.HTTPError as exc:
+        elapsed = round(time.perf_counter() - started, 4)
+        error_type = "proxy_502" if exc.code == 502 else "healthcheck_failed"
+        raise RuntimeError(
+            f"Qdrant {error_type} url={url!r} status={exc.code} elapsed_seconds={elapsed} exception_repr={exc!r}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        elapsed = round(time.perf_counter() - started, 4)
+        reason = getattr(exc, "reason", None)
+        reason_text = repr(reason)
+        if "ConnectionRefused" in reason_text or "refused" in reason_text.lower():
+            error_type = "connection_refused"
+        else:
+            error_type = "container_not_running"
+        raise RuntimeError(
+            f"Qdrant {error_type} url={url!r} elapsed_seconds={elapsed} exception_repr={exc!r}"
+        ) from exc
 
 
-def _as_list(value: Any) -> list[Any]:
-    if value is None:
-        return []
-    if isinstance(value, list):
-        return value
-    if isinstance(value, (tuple, set)):
-        return list(value)
-    return [value]
-
-
-def _unique_list(values: Any) -> list[Any]:
-    unique: list[Any] = []
-    for value in values:
-        if value is None or value in unique:
-            continue
-        unique.append(value)
-    return unique
+def _is_local_qdrant_url(qdrant_url: str) -> bool:
+    lowered = qdrant_url.lower()
+    return any(host in lowered for host in LOCAL_QDRANT_HOSTS)
 
 
 def _run_task_key(run_id: str, task_id: str) -> str:
@@ -661,5 +661,5 @@ def _hash_text(text: str) -> str:
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
-def _point_id(content_hash: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, content_hash))
+def _point_id(content_hash: str, run_id: str, task_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{run_id}::{task_id}::{content_hash}"))

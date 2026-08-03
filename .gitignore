@@ -13,4 +13,4 @@ cache/
 *.cache
 .DS_Store
 .pytest_cache/
-.pytest_tmp/
+.pytest_tmp*/
