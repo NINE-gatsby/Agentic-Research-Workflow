@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from collections import Counter, defaultdict
@@ -290,6 +291,7 @@ class ContextManager:
         expected_task_id: str | None,
     ) -> tuple[EvidenceCandidate | None, str | None]:
         try:
+            chunk_ids: list[str] = []
             if isinstance(item, EvidenceBlock):
                 chunk = EvidenceChunk(
                     chunk_id=item.chunk_id,
@@ -302,12 +304,14 @@ class ContextManager:
                     retrieved_at=item.retrieved_at,
                 )
                 payload = item.to_dict()
+                chunk_ids = list(item.chunk_ids)
             elif isinstance(item, EvidenceChunk):
                 chunk = item
                 payload = {}
             elif hasattr(item, "chunk"):
                 chunk = item.chunk
                 payload = dict(getattr(item, "payload", {}) or {})
+                chunk_ids = [str(value) for value in getattr(item, "chunk_ids", []) if str(value)]
             elif isinstance(item, dict):
                 payload = dict(item.get("payload", {}) or {})
                 text = str(item.get("text") or payload.get("text") or item.get("selected_text") or "")
@@ -321,10 +325,14 @@ class ContextManager:
                     published_at=item.get("published_at", payload.get("published_at")),
                     retrieved_at=str(item.get("retrieved_at") or payload.get("retrieved_at") or ""),
                 )
-                payload.update({key: value for key, value in item.items() if key not in {"payload"}})
             else:
                 return None, f"Unsupported candidate type: {type(item).__name__}"
 
+            conflict = _candidate_field_conflict(item, chunk, payload)
+            if conflict:
+                return None, conflict
+            if isinstance(item, dict):
+                payload.update({key: value for key, value in item.items() if key != "payload"})
             if not chunk.source_id or not chunk.chunk_id:
                 return None, "Missing source_id or chunk_id."
             if not (chunk.text or "").strip():
@@ -364,7 +372,11 @@ class ContextManager:
                     url=chunk.url or str(payload.get("source_url") or ""),
                     domain=domain,
                     content_hash=str(payload.get("content_hash") or ""),
-                    content_origin=str(payload.get("content_origin") or "direct_fetch"),
+                    content_origin=(
+                        str(payload.get("content_origin") or "")
+                        if "content_origin" in payload
+                        else "direct_fetch"
+                    ),
                     fetch_status=fetch_status,
                     run_id=candidate_run_id,
                     task_id=candidate_task_id,
@@ -383,6 +395,7 @@ class ContextManager:
                     published_at=chunk.published_at,
                     retrieved_at=chunk.retrieved_at,
                     position=chunk.position,
+                    chunk_ids=chunk_ids,
                 ),
                 None,
             )
@@ -414,7 +427,7 @@ class ContextManager:
                     continue
                 can_merge = (
                     candidate.position == current.position + len(current.chunk_ids)
-                    and current.source_id == candidate.source_id
+                    and _candidates_are_merge_compatible(current, candidate)
                     and available_tokens > 0
                 )
                 combined_text = f"{current.text}\n{candidate.text}"
@@ -445,43 +458,59 @@ class ContextManager:
         right: EvidenceCandidate,
         combined_text: str,
     ) -> EvidenceCandidate:
+        if right.position < left.position:
+            left, right = right, left
+        combined_text = f"{left.text}\n{right.text}"
         chunk_ids = [*left.chunk_ids, *right.chunk_ids]
         chunk_id = "+".join(chunk_ids)
+        anchor = _select_merge_anchor(left, right)
+        normalized_text = normalize_text(combined_text)
+        content_hash = _hash_candidate_text(combined_text)
+        payload = _merged_payload(
+            anchor=anchor,
+            left=left,
+            right=right,
+            chunk_id=chunk_id,
+            chunk_ids=chunk_ids,
+            combined_text=combined_text,
+            content_hash=content_hash,
+            position=left.position,
+        )
         chunk = EvidenceChunk(
             chunk_id=chunk_id,
             source_id=left.source_id,
             text=combined_text,
             position=left.position,
-            title=left.title,
-            url=left.url,
-            published_at=left.published_at,
-            retrieved_at=left.retrieved_at,
+            title=anchor.title,
+            url=anchor.url,
+            published_at=anchor.published_at,
+            retrieved_at=anchor.retrieved_at,
         )
         return EvidenceCandidate(
             chunk=chunk,
-            payload=dict(left.payload),
+            payload=payload,
             source_id=left.source_id,
             chunk_id=chunk_id,
             text=combined_text,
-            title=left.title,
-            url=left.url,
-            domain=left.domain,
-            content_hash=left.content_hash,
-            content_origin=left.content_origin,
-            fetch_status=left.fetch_status,
-            run_id=left.run_id,
-            task_id=left.task_id,
-            final_rank=min(_rank_or_large(left.final_rank), _rank_or_large(right.final_rank)),
-            dense_rank=left.dense_rank,
-            bm25_rank=left.bm25_rank,
-            rrf_score=left.rrf_score,
-            rerank_score=left.rerank_score,
-            retrieval_score=left.retrieval_score,
-            published_at=left.published_at,
-            retrieved_at=left.retrieved_at,
+            title=anchor.title,
+            url=anchor.url,
+            domain=anchor.domain,
+            content_hash=content_hash,
+            content_origin=anchor.content_origin,
+            fetch_status=anchor.fetch_status,
+            run_id=anchor.run_id,
+            task_id=anchor.task_id,
+            final_rank=_min_non_none(left.final_rank, right.final_rank),
+            dense_rank=_min_non_none(left.dense_rank, right.dense_rank),
+            bm25_rank=_min_non_none(left.bm25_rank, right.bm25_rank),
+            rrf_score=_max_non_none(left.rrf_score, right.rrf_score),
+            rerank_score=_max_non_none(left.rerank_score, right.rerank_score),
+            retrieval_score=_max_non_none(left.retrieval_score, right.retrieval_score),
+            published_at=anchor.published_at,
+            retrieved_at=anchor.retrieved_at,
             position=left.position,
-            normalized_url=left.normalized_url,
-            normalized_text=normalize_text(combined_text),
+            normalized_url=anchor.normalized_url,
+            normalized_text=normalized_text,
             chunk_ids=chunk_ids,
         )
 
@@ -620,6 +649,146 @@ class ContextManager:
         )
 
 
+
+def _candidate_field_conflict(item: Any, chunk: EvidenceChunk, payload: dict[str, Any]) -> str | None:
+    """Reject contradictory non-empty representations before building a candidate."""
+    for field in ("source_id", "chunk_id", "text"):
+        values = [
+            ("chunk", getattr(chunk, field, None)),
+            ("top_level", _item_field(item, field)),
+            ("payload", payload.get(field)),
+        ]
+        conflict = _conflicting_value_sources(field, values)
+        if conflict:
+            return conflict
+    for field in ("run_id", "task_id"):
+        conflict = _conflicting_value_sources(
+            field,
+            [
+                ("top_level", _item_field(item, field)),
+                ("payload", payload.get(field)),
+            ],
+        )
+        if conflict:
+            return conflict
+    return None
+
+
+def _item_field(item: Any, field: str) -> Any:
+    if isinstance(item, dict):
+        return item.get(field)
+    return getattr(item, field, None)
+
+
+def _conflicting_value_sources(field: str, values: list[tuple[str, Any]]) -> str | None:
+    populated = [
+        (label, {str(value) for value in _as_list(raw) if value is not None and str(value) != ""})
+        for label, raw in values
+    ]
+    populated = [(label, items) for label, items in populated if items]
+    if len(populated) < 2:
+        return None
+    anchor_label, anchor_values = populated[0]
+    for label, current_values in populated[1:]:
+        if anchor_values.isdisjoint(current_values):
+            return f"Conflicting {field} between {anchor_label} and {label}."
+    return None
+
+
+def _candidates_are_merge_compatible(left: EvidenceCandidate, right: EvidenceCandidate) -> bool:
+    """Adjacent chunks merge only when ownership and source metadata agree."""
+    return (
+        left.source_id == right.source_id
+        and _optional_metadata_matches(left.run_id, right.run_id)
+        and _optional_metadata_matches(left.task_id, right.task_id)
+        and _optional_metadata_matches(left.normalized_url, right.normalized_url)
+        and _optional_metadata_matches(left.content_origin, right.content_origin)
+    )
+
+
+def _optional_metadata_matches(left: Any, right: Any) -> bool:
+    left_text = "" if left is None else str(left).strip()
+    right_text = "" if right is None else str(right).strip()
+    if not left_text and not right_text:
+        return True
+    if not left_text or not right_text:
+        return False
+    return left_text == right_text
+
+
+def _select_merge_anchor(left: EvidenceCandidate, right: EvidenceCandidate) -> EvidenceCandidate:
+    if left.final_rank is None and right.final_rank is not None:
+        return right
+    if right.final_rank is None and left.final_rank is not None:
+        return left
+    if left.final_rank is not None and right.final_rank is not None:
+        if right.final_rank < left.final_rank:
+            return right
+        if left.final_rank < right.final_rank:
+            return left
+    left_score = left.retrieval_score
+    right_score = right.retrieval_score
+    if right_score is not None and (left_score is None or right_score > left_score):
+        return right
+    return left
+
+
+def _min_non_none(left: int | None, right: int | None) -> int | None:
+    values = [value for value in (left, right) if value is not None]
+    return min(values) if values else None
+
+
+def _max_non_none(left: float | None, right: float | None) -> float | None:
+    values = [value for value in (left, right) if value is not None]
+    return max(values) if values else None
+
+
+def _hash_candidate_text(text: str) -> str:
+    normalized = normalize_text(text)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _merged_payload(
+    *,
+    anchor: EvidenceCandidate,
+    left: EvidenceCandidate,
+    right: EvidenceCandidate,
+    chunk_id: str,
+    chunk_ids: list[str],
+    combined_text: str,
+    content_hash: str,
+    position: int,
+) -> dict[str, Any]:
+    if not anchor.payload:
+        return {}
+    payload = dict(anchor.payload)
+    payload.update(
+        {
+            "source_id": anchor.source_id,
+            "chunk_id": chunk_id,
+            "chunk_ids": list(chunk_ids),
+            "text": combined_text,
+            "content_hash": content_hash,
+            "run_id": anchor.run_id,
+            "task_id": anchor.task_id,
+            "position": position,
+            "merged_from_chunk_ids": list(chunk_ids),
+            "merged_from_content_hashes": _merge_hash_history(left, right),
+        }
+    )
+    return payload
+
+
+def _merge_hash_history(left: EvidenceCandidate, right: EvidenceCandidate) -> list[str]:
+    hashes: list[str] = []
+    for candidate in (left, right):
+        previous = candidate.payload.get("merged_from_content_hashes") if candidate.payload else None
+        values = _as_list(previous) if previous else [candidate.content_hash]
+        for value in values:
+            text = str(value or "")
+            if text and text not in hashes:
+                hashes.append(text)
+    return hashes
 
 def _candidate_identity(item: Any, candidate: EvidenceCandidate | None = None) -> tuple[str, str]:
     if candidate is not None:

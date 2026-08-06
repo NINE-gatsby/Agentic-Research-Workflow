@@ -74,7 +74,7 @@ class EvidenceDeduplicator:
         self,
         candidates: list[EvidenceCandidate],
     ) -> tuple[list[EvidenceCandidate], list[DiscardRecord], dict[str, int]]:
-        kept, url_discards = self._dedupe_by_key(candidates, "normalized_url", "duplicate_url")
+        kept, url_discards = self._dedupe_same_url_chunk(candidates)
         kept, hash_discards = self._dedupe_by_key(kept, "content_hash", "duplicate_hash")
         kept, text_discards = self._dedupe_by_key(kept, "normalized_text", "duplicate_hash")
         kept, near_discards = self._dedupe_near(kept)
@@ -85,6 +85,37 @@ class EvidenceDeduplicator:
             "near_duplicate": len(near_discards),
         }
         return kept, discards, stats
+
+    @staticmethod
+    def _dedupe_same_url_chunk(
+        candidates: list[EvidenceCandidate],
+    ) -> tuple[list[EvidenceCandidate], list[DiscardRecord]]:
+        """A URL identifies a source page, not a unique chunk."""
+        best_by_key: dict[tuple[str, str], EvidenceCandidate] = {}
+        kept_without_key: list[EvidenceCandidate] = []
+        discards: list[DiscardRecord] = []
+        for candidate in sorted(candidates, key=_candidate_sort_key):
+            if not candidate.normalized_url or not candidate.chunk_id:
+                kept_without_key.append(candidate)
+                continue
+            key = (candidate.normalized_url, candidate.chunk_id)
+            current = best_by_key.get(key)
+            if current is None:
+                best_by_key[key] = candidate
+                continue
+            winner, loser = _choose_better(current, candidate)
+            best_by_key[key] = winner
+            discards.append(
+                DiscardRecord(
+                    source_id=loser.source_id,
+                    chunk_id=loser.chunk_id,
+                    reason="duplicate_url",
+                    detail=f"Duplicate URL and chunk_id retained {winner.chunk_id}.",
+                    original_rank=loser.final_rank,
+                )
+            )
+        kept = [*best_by_key.values(), *kept_without_key]
+        return sorted(_unique_candidates(kept), key=_candidate_sort_key), discards
 
     @staticmethod
     def _dedupe_by_key(
@@ -128,6 +159,8 @@ class EvidenceDeduplicator:
         for candidate in sorted(candidates, key=_candidate_sort_key):
             duplicate_of: EvidenceCandidate | None = None
             for current in kept:
+                if _are_adjacent_chunks(candidate, current):
+                    continue
                 if _protected_facts_conflict(candidate.text, current.text):
                     continue
                 similarity = jaccard_similarity(candidate.normalized_text, current.normalized_text)
@@ -209,6 +242,9 @@ def _protected_facts_conflict(text_a: str, text_b: str) -> bool:
     return bool(numeric_a or numeric_b) and numeric_a != numeric_b
 
 
+def _are_adjacent_chunks(left: EvidenceCandidate, right: EvidenceCandidate) -> bool:
+    return left.source_id == right.source_id and abs(left.position - right.position) == 1
+
 def _choose_better(
     current: EvidenceCandidate,
     candidate: EvidenceCandidate,
@@ -227,10 +263,10 @@ def _candidate_sort_key(candidate: EvidenceCandidate) -> tuple[int, int, int, st
 
 
 def _unique_candidates(candidates: list[EvidenceCandidate]) -> list[EvidenceCandidate]:
-    seen: set[str] = set()
+    seen: set[tuple[str, str, str]] = set()
     unique: list[EvidenceCandidate] = []
     for candidate in candidates:
-        key = candidate.chunk_id
+        key = (candidate.source_id, candidate.chunk_id, candidate.normalized_url)
         if key in seen:
             continue
         seen.add(key)
