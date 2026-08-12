@@ -38,7 +38,7 @@ class TokenCounter:
             if self.tokenizer_mode == "tiktoken":
                 return self._heuristic_count(text, model_name, "tiktoken_unavailable")
 
-        if self.tokenizer_mode in {"auto", "hf", "huggingface"}:
+        if model_name and self.tokenizer_mode in {"auto", "hf", "huggingface"}:
             result = self._count_with_hf(text, model_name)
             if result is not None:
                 return result

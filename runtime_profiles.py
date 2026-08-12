@@ -154,7 +154,6 @@ def resolve_runtime_profile(
         max_sources_per_domain=max_sources_per_domain,
         near_duplicate_threshold=near_duplicate_threshold,
         keep_neighbor_sentences=keep_neighbor_sentences,
-        model_name=embedding_model,
     )
     return RuntimeResolution(
         runtime_profile=profile_name,

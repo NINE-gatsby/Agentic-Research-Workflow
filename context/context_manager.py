@@ -59,7 +59,7 @@ class ContextConfig:
             "near_duplicate_threshold": _env_float("CONTEXT_NEAR_DUP_THRESHOLD", 0.92),
             "keep_neighbor_sentences": _env_bool("CONTEXT_KEEP_NEIGHBOR_SENTENCES", True),
             "token_counter": os.getenv("CONTEXT_TOKEN_COUNTER", "auto"),
-            "model_name": os.getenv("CONTEXT_TOKENIZER_MODEL") or os.getenv("EMBEDDING_MODEL"),
+            "model_name": os.getenv("CONTEXT_TOKENIZER_MODEL") or None,
         }
         data.update({key: value for key, value in overrides.items() if value is not None})
         config = cls(**data)

@@ -51,3 +51,40 @@ def test_profiles_and_safe_runtime_config_contain_no_api_key(monkeypatch) -> Non
     assert all("api_key" not in key.lower() for key in safe)
     assert "should-not-appear" not in repr(safe)
     assert "should-not-appear" not in repr(RUNTIME_PROFILES)
+
+
+def test_local_hybrid_embedding_model_is_not_context_tokenizer(monkeypatch) -> None:
+    monkeypatch.delenv("CONTEXT_TOKENIZER_MODEL", raising=False)
+
+    resolved = resolve_runtime_profile(
+        runtime_profile="local-hybrid",
+        embedding_model="legacy-hashing",
+    )
+
+    assert resolved.vector_config.embedding_model == "legacy-hashing"
+    assert resolved.context_config.model_name is None
+
+
+def test_server_native_embedding_model_is_not_context_tokenizer(monkeypatch) -> None:
+    monkeypatch.delenv("CONTEXT_TOKENIZER_MODEL", raising=False)
+    embedding_model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+    resolved = resolve_runtime_profile(
+        runtime_profile="server-native",
+        embedding_model=embedding_model,
+    )
+
+    assert resolved.vector_config.embedding_model == embedding_model
+    assert resolved.context_config.model_name is None
+
+
+def test_explicit_context_tokenizer_model_is_independent_of_embedding(monkeypatch) -> None:
+    monkeypatch.setenv("CONTEXT_TOKENIZER_MODEL", "explicit-context-tokenizer")
+
+    resolved = resolve_runtime_profile(
+        runtime_profile="local-hybrid",
+        embedding_model="legacy-hashing",
+    )
+
+    assert resolved.vector_config.embedding_model == "legacy-hashing"
+    assert resolved.context_config.model_name == "explicit-context-tokenizer"
