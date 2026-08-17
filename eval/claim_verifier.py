@@ -62,12 +62,20 @@ class SupportStatus(StrEnum):
     NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
+class ClaimScope(StrEnum):
+    CONTENT = "CONTENT"
+    EVIDENCE_LIMITATION = "EVIDENCE_LIMITATION"
+    SOURCE_METADATA = "SOURCE_METADATA"
+    CORPUS_AVAILABILITY = "CORPUS_AVAILABILITY"
+
+
 @dataclass(slots=True)
 class ParsedClaim:
     claim_id: str
     text: str
     citation_ids: list[str]
     claim_type: str
+    claim_scope: ClaimScope
     is_factual: bool
     is_high_risk: bool
 
@@ -77,6 +85,7 @@ class ClaimAuditResult:
     claim_text: str
     citation_ids: list[str]
     claim_type: str
+    claim_scope: ClaimScope
     is_factual: bool
     is_high_risk: bool
     support_status: SupportStatus
@@ -88,6 +97,7 @@ class ClaimAuditResult:
             "claim_text": self.claim_text,
             "citation_ids": self.citation_ids,
             "claim_type": self.claim_type,
+            "claim_scope": self.claim_scope.value,
             "is_factual": self.is_factual,
             "is_high_risk": self.is_high_risk,
             "support_status": self.support_status.value,
@@ -123,6 +133,38 @@ def remove_citation_ids(text: str, source_ids: list[str]) -> str:
     return CITATION_GROUP_RE.sub(replace, text)
 
 
+EVIDENCE_LIMITATION_RE = re.compile(
+    r"(?:现有证据不足以确认|当前\s*Evidence\s*无法支持|当前材料未能验证|未获得足够证据证明|"
+    r"现有来源未提供依据|无法从当前来源确认|本报告不据此作事实结论)",
+    re.IGNORECASE,
+)
+CORPUS_AVAILABILITY_RE = re.compile(
+    r"(?:当前|现有|本轮|本报告).{0,16}(?:证据库|证据集|证据|语料库|语料|材料|来源)"
+    r".{0,24}(?:未包含|不包含|未提供|未覆盖|缺少|未检索到|未获得|不可用|无法取得)",
+    re.IGNORECASE,
+)
+SOURCE_METADATA_RE = re.compile(
+    r"(?:\bS\d+\b|该来源|这一来源|来源页面|网页|文章).{0,28}"
+    r"(?:商业博客|技术博客|官方文档|企业官网|研究机构|媒体|社区|营销页面|作者|发布者|来源类型)",
+    re.IGNORECASE,
+)
+RETENTION_DURATION_RE = re.compile(
+    r"(?:日志|记录|数据|材料).{0,20}(?:保留|保存|留存|存储).{0,12}\d+(?:\.\d+)?\s*(?:小时|天|日|周|个月|月|年)"
+    r"|(?:保留|保存|留存|存储).{0,12}(?:日志|记录|数据|材料).{0,12}\d+(?:\.\d+)?\s*(?:小时|天|日|周|个月|月|年)"
+)
+
+
+def classify_claim_scope(text: str) -> ClaimScope:
+    clean = CITATION_GROUP_RE.sub("", text or "").strip()
+    if EVIDENCE_LIMITATION_RE.search(clean):
+        return ClaimScope.EVIDENCE_LIMITATION
+    if CORPUS_AVAILABILITY_RE.search(clean):
+        return ClaimScope.CORPUS_AVAILABILITY
+    if SOURCE_METADATA_RE.search(clean):
+        return ClaimScope.SOURCE_METADATA
+    return ClaimScope.CONTENT
+
+
 def classify_high_risk_claim(text: str) -> tuple[bool, str]:
     clean = CITATION_GROUP_RE.sub("", text or "").strip()
     if not clean:
@@ -138,6 +180,8 @@ def classify_high_risk_claim(text: str) -> tuple[bool, str]:
     if PERCENT_RE.search(clean) or (
         YEAR_RE.search(clean) and (STATISTICAL_RE.search(clean) or TEMPORAL_ASSERTION_RE.search(clean))
     ):
+        return True, "numeric_or_temporal_statistic"
+    if RETENTION_DURATION_RE.search(clean):
         return True, "numeric_or_temporal_statistic"
     case_text = re.sub(r"\bAI\s+Agents?\b", "", clean, flags=re.IGNORECASE)
     recommendation = re.search(r"(?:应|建议|可考虑|可以|宜|需要|推荐)", clean)
@@ -161,12 +205,14 @@ def extract_report_claims(report: str) -> list[ParsedClaim]:
             if len(plain) < 4:
                 continue
             is_high_risk, claim_type = classify_high_risk_claim(segment)
+            claim_scope = classify_claim_scope(segment)
             claims.append(
                 ParsedClaim(
                     claim_id=f"C{len(claims) + 1}",
                     text=plain,
                     citation_ids=extract_citation_ids(segment),
                     claim_type=claim_type,
+                    claim_scope=claim_scope,
                     is_factual=is_high_risk,
                     is_high_risk=is_high_risk,
                 )
@@ -193,6 +239,14 @@ class ClaimVerifier:
         pending: list[tuple[ParsedClaim, list[dict[str, Any]]]] = []
 
         for claim in high_risk_claims:
+            if claim.claim_scope is not ClaimScope.CONTENT:
+                results[claim.claim_id] = self._result(
+                    claim,
+                    SupportStatus.NOT_APPLICABLE,
+                    self._non_content_reason(claim.claim_scope),
+                    [],
+                )
+                continue
             legal_citations = [source_id for source_id in claim.citation_ids if source_id in allowed]
             mapped_evidence = [
                 block
@@ -331,6 +385,21 @@ class ClaimVerifier:
         return mapped
 
     @staticmethod
+    def _non_content_reason(scope: ClaimScope) -> str:
+        reasons = {
+            ClaimScope.EVIDENCE_LIMITATION: (
+                "Explicit evidence-limitation statement; content entailment is not applicable."
+            ),
+            ClaimScope.SOURCE_METADATA: (
+                "Source-metadata statement requires metadata validation, not body-text entailment."
+            ),
+            ClaimScope.CORPUS_AVAILABILITY: (
+                "Corpus-availability statement requires corpus metadata, not body-text entailment."
+            ),
+        }
+        return reasons.get(scope, "Content entailment is not applicable.")
+
+    @staticmethod
     def _result(
         claim: ParsedClaim,
         status: SupportStatus,
@@ -341,6 +410,7 @@ class ClaimVerifier:
             claim_text=claim.text,
             citation_ids=claim.citation_ids,
             claim_type=claim.claim_type,
+            claim_scope=claim.claim_scope,
             is_factual=claim.is_factual,
             is_high_risk=claim.is_high_risk,
             support_status=status,

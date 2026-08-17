@@ -18,6 +18,7 @@ from eval.claim_verifier import (
     remove_citation_ids,
     split_reference_section,
 )
+from eval.refiner_guard import evaluate_refiner_candidate
 from eval.metrics import compute_rule_metrics
 from llm import LLMClient
 from memory import MemoryStore
@@ -223,26 +224,17 @@ async def run_pipeline(
         final_report = initial_report
         red_reviews: list[dict[str, Any]] = []
         blue_actions: list[dict[str, Any]] = []
+        refiner_guard: dict[str, Any] = {"rounds": []}
 
         if enable_red_blue:
-            for round_index in range(1, 3):
-                review = await red_agent.review(final_report, question)
-                red_reviews.append(review)
-                high_issues = [
-                    issue for issue in review.get("issues", []) if issue.get("severity") == "high"
-                ]
-                if not high_issues:
-                    break
-                repair_result = await blue_agent.repair(
-                    final_report,
-                    high_issues,
-                    question=question,
-                    round_index=round_index,
-                    allowed_source_ids=allowed_source_ids,
-                    evidence_blocks=refiner_evidence_blocks,
-                )
-                blue_actions.extend(repair_result.get("actions", []))
-                final_report = repair_result.get("revised_report", final_report)
+            final_report, red_reviews, blue_actions, refiner_guard = await _run_refiner_rounds(
+                report=final_report,
+                question=question,
+                red_agent=red_agent,
+                blue_agent=blue_agent,
+                allowed_source_ids=allowed_source_ids,
+                evidence_blocks=refiner_evidence_blocks,
+            )
 
         citation_validation = validate_report_citations_text(final_report, allowed_source_ids)
         if citation_validation["illegal_citations"]:
@@ -311,6 +303,7 @@ async def run_pipeline(
             "memory_conflicts": memory_conflicts,
             "red_reviews": red_reviews,
             "blue_actions": blue_actions,
+            "refiner_guard": refiner_guard,
             "evaluation": evaluation,
             "rule_metrics": rule_metrics,
         }
@@ -339,6 +332,7 @@ async def run_pipeline(
                 citation_validation=citation_validation,
                 claim_validation=claim_validation,
                 faithfulness_validation=faithfulness_validation,
+                refiner_guard=refiner_guard,
                 sample_limit=validation_sample_limit,
             )
             context_package_paths = validation_paths.get("context_packages", [])
@@ -358,6 +352,7 @@ async def run_pipeline(
                     "citation_validation": citation_validation,
                     "claim_validation": claim_validation,
                     "faithfulness_validation": faithfulness_validation,
+                    "refiner_guard": refiner_guard,
                     "collection_info": collection_info,
                     "retriever_info": retriever_info,
                     "validation_dir": validation_paths.get("validation_dir"),
@@ -374,6 +369,7 @@ async def run_pipeline(
             "final_report": final_report,
             "red_reviews": red_reviews,
             "blue_actions": blue_actions,
+            "refiner_guard": refiner_guard,
             "evaluation": evaluation,
             "rule_metrics": rule_metrics,
             "memories": memories,
@@ -404,6 +400,63 @@ async def run_pipeline(
             await web_fetcher.aclose()
         if retriever is not None:
             retriever.close()
+
+
+async def _run_refiner_rounds(
+    *,
+    report: str,
+    question: str,
+    red_agent: Any,
+    blue_agent: Any,
+    allowed_source_ids: list[str],
+    evidence_blocks: list[dict[str, Any]],
+    max_rounds: int = 2,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    last_safe_report = report
+    red_reviews: list[dict[str, Any]] = []
+    accepted_actions: list[dict[str, Any]] = []
+    guard_rounds: list[dict[str, Any]] = []
+
+    for round_index in range(1, max_rounds + 1):
+        review = await red_agent.review(last_safe_report, question)
+        red_reviews.append(review)
+        high_issues = [
+            issue for issue in review.get("issues", []) if issue.get("severity") == "high"
+        ]
+        if not high_issues:
+            break
+        repair_result = await blue_agent.repair(
+            last_safe_report,
+            high_issues,
+            question=question,
+            round_index=round_index,
+            allowed_source_ids=allowed_source_ids,
+            evidence_blocks=evidence_blocks,
+        )
+        candidate_report = repair_result.get("revised_report", last_safe_report)
+        if not isinstance(candidate_report, str):
+            candidate_report = last_safe_report
+        guard_result = evaluate_refiner_candidate(
+            last_safe_report,
+            candidate_report,
+            allowed_source_ids,
+            evidence_blocks,
+            round_index=round_index,
+        )
+        guard_record = guard_result.to_dict()
+        guard_record.update(
+            {
+                "input_report_chars": len(last_safe_report),
+                "candidate_report_chars": len(candidate_report),
+                "candidate_action_count": len(repair_result.get("actions", [])),
+            }
+        )
+        guard_rounds.append(guard_record)
+        if guard_result.accepted:
+            last_safe_report = candidate_report
+            accepted_actions.extend(repair_result.get("actions", []))
+
+    return last_safe_report, red_reviews, accepted_actions, {"rounds": guard_rounds}
 
 def _collect_context_packages(
     task_results: list[dict[str, Any]],
@@ -718,6 +771,7 @@ def save_validation_outputs(
     citation_validation: dict[str, Any],
     claim_validation: dict[str, Any],
     faithfulness_validation: dict[str, Any],
+    refiner_guard: dict[str, Any],
     sample_limit: int = 20,
 ) -> dict[str, Any]:
     validation_dir = ROOT / "outputs" / "validation" / run_id
@@ -760,6 +814,7 @@ def save_validation_outputs(
         "citation_validation_passed": citation_validation.get("citation_validation_passed", False),
         "claim_validation": claim_validation,
         "faithfulness_validation": faithfulness_validation,
+        "refiner_guard": refiner_guard,
     }
     retrieval_summary = {
         "retrieval_result_count": len(retrieval_results),
