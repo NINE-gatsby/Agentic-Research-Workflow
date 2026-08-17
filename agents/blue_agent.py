@@ -16,6 +16,24 @@ class BlueAgent:
     def _load_prompt(self) -> str:
         return self.prompt_path.read_text(encoding="utf-8")
 
+    @staticmethod
+    def _prompt_evidence_blocks(evidence_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        compact: list[dict[str, Any]] = []
+        for block in evidence_blocks:
+            if not isinstance(block, dict):
+                continue
+            selected_text = str(block.get("selected_text") or "").strip()
+            if not selected_text or not block.get("source_id"):
+                continue
+            compact.append(
+                {
+                    "source_id": str(block["source_id"]),
+                    "chunk_ids": [str(item) for item in (block.get("chunk_ids") or [])],
+                    "selected_text": selected_text[:2500],
+                }
+            )
+        return compact
+
     def _mock_repair(
         self,
         report: str,
@@ -58,6 +76,8 @@ class BlueAgent:
         issues: list[dict[str, Any]],
         question: str = "",
         round_index: int = 1,
+        allowed_source_ids: list[str] | None = None,
+        evidence_blocks: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if self.llm_client.provider == "mock":
             await asyncio.sleep(0.03)
@@ -69,6 +89,8 @@ class BlueAgent:
             report=report,
             issues=issues,
             round_index=round_index,
+            allowed_source_ids=allowed_source_ids or [],
+            evidence_blocks=self._prompt_evidence_blocks(evidence_blocks or []),
         )
         default = self._mock_repair(report, issues, round_index)
         parsed = await asyncio.to_thread(self.llm_client.generate_json, prompt, default)

@@ -12,6 +12,20 @@
 Red Agent issues：
 {issues}
 
+本轮允许使用的 source IDs：
+{allowed_source_ids}
+
+本轮唯一允许作为事实依据的 EvidenceBlocks：
+{evidence_blocks}
+
+Evidence-grounded repair contract：
+
+- NO EVIDENCE -> REMOVE / WEAKEN / QUALIFY.
+- 如果 Critic 指出 evidence insufficient、citation weak、source missing 或 factual uncertainty，只能删除事实、降低措辞、改为建议/假设、明确证据不足，或使用以上 EvidenceBlocks 重写。
+- 禁止使用模型自身记忆补充证据。
+- 禁止新增 EvidenceBlocks 中不存在的法规条款、百分比、数字、公司案例、机构研究结论、政策名称或文件标题。
+- 每个保留或新增的高风险事实必须紧邻合法 citation；没有证据时应写“现有证据不足以确认”，不得编造。
+
 只能执行 ADD、DELETE、MODIFY、VERIFY 四类动作。
 只返回 JSON：
 {
@@ -25,4 +39,3 @@ Red Agent issues：
   ],
   "revised_report": "修复后的 Markdown 报告"
 }
-

@@ -12,6 +12,12 @@ from urllib.parse import urlparse
 
 from agents import BlueAgent, EvaluatorAgent, PlannerAgent, RedAgent, ResearcherAgent, SynthesizerAgent
 from context import ContextConfig
+from eval.claim_verifier import (
+    ClaimVerifier,
+    extract_citation_ids,
+    remove_citation_ids,
+    split_reference_section,
+)
 from eval.metrics import compute_rule_metrics
 from llm import LLMClient
 from memory import MemoryStore
@@ -157,6 +163,7 @@ async def run_pipeline(
         synthesizer = SynthesizerAgent(llm_client, context_config=context_config)
         red_agent = RedAgent(llm_client)
         blue_agent = BlueAgent(llm_client)
+        claim_verifier = ClaimVerifier(llm_client)
         evaluator_agent = EvaluatorAgent(llm_client)
         knowledge_base = load_knowledge()
         memory_store = MemoryStore(ROOT / "outputs" / "logs" / "memory.sqlite") if enable_memory else None
@@ -203,6 +210,16 @@ async def run_pipeline(
         )
         context_packages = _collect_context_packages(task_results, synthesizer_context_package)
         context_summary = _summarize_context_packages(context_packages)
+        allowed_source_ids = (
+            list(synthesizer_context_package.get("used_source_ids", []))
+            if synthesizer_context_package
+            else [str(source.get("source_id")) for source in used_sources if source.get("source_id")]
+        )
+        refiner_evidence_blocks = (
+            list(synthesizer_context_package.get("evidence_blocks", []))
+            if synthesizer_context_package
+            else []
+        )
         final_report = initial_report
         red_reviews: list[dict[str, Any]] = []
         blue_actions: list[dict[str, Any]] = []
@@ -221,15 +238,12 @@ async def run_pipeline(
                     high_issues,
                     question=question,
                     round_index=round_index,
+                    allowed_source_ids=allowed_source_ids,
+                    evidence_blocks=refiner_evidence_blocks,
                 )
                 blue_actions.extend(repair_result.get("actions", []))
                 final_report = repair_result.get("revised_report", final_report)
 
-        allowed_source_ids = (
-            list(synthesizer_context_package.get("used_source_ids", []))
-            if synthesizer_context_package
-            else [str(source.get("source_id")) for source in used_sources if source.get("source_id")]
-        )
         citation_validation = validate_report_citations_text(final_report, allowed_source_ids)
         if citation_validation["illegal_citations"]:
             final_report = strip_illegal_citations(final_report, citation_validation["illegal_citations"], used_sources)
@@ -237,6 +251,20 @@ async def run_pipeline(
         used_sources = [source for source in used_sources if str(source.get("source_id")) in citation_validation["report_citations"]]
         final_report = CitationFormatter.ensure_reference_section(_report_body(final_report), used_sources)
         citation_validation = validate_report_citations_text(final_report, allowed_source_ids)
+        claim_validation = await asyncio.to_thread(
+            claim_verifier.audit,
+            final_report,
+            allowed_source_ids,
+            refiner_evidence_blocks,
+        )
+        faithfulness_validation = {
+            "citation_validation_passed": citation_validation["citation_validation_passed"],
+            "claim_validation_passed": claim_validation["claim_validation_passed"],
+            "faithfulness_validation_passed": (
+                citation_validation["citation_validation_passed"]
+                and claim_validation["claim_validation_passed"]
+            ),
+        }
 
         runtime_config = _runtime_config_dict(
             runtime_profile=runtime_profile_name,
@@ -276,6 +304,8 @@ async def run_pipeline(
             "context_packages": context_packages,
             "context_summary": context_summary,
             "citation_validation": citation_validation,
+            "claim_validation": claim_validation,
+            "faithfulness_validation": faithfulness_validation,
             "memory_count": len(memories),
             "deduplicated_memory_count": deduplicated_count,
             "memory_conflicts": memory_conflicts,
@@ -307,6 +337,8 @@ async def run_pipeline(
                 collection_info=collection_info,
                 retriever_info=retriever_info,
                 citation_validation=citation_validation,
+                claim_validation=claim_validation,
+                faithfulness_validation=faithfulness_validation,
                 sample_limit=validation_sample_limit,
             )
             context_package_paths = validation_paths.get("context_packages", [])
@@ -324,6 +356,8 @@ async def run_pipeline(
                     "fetch_summary": fetch_summary,
                     "context_summary": context_summary,
                     "citation_validation": citation_validation,
+                    "claim_validation": claim_validation,
+                    "faithfulness_validation": faithfulness_validation,
                     "collection_info": collection_info,
                     "retriever_info": retriever_info,
                     "validation_dir": validation_paths.get("validation_dir"),
@@ -354,6 +388,8 @@ async def run_pipeline(
             "context_packages": context_packages,
             "context_summary": context_summary,
             "citation_validation": citation_validation,
+            "claim_validation": claim_validation,
+            "faithfulness_validation": faithfulness_validation,
             "runtime_config": runtime_config,
             "context_package_paths": context_package_paths,
             "collection_info": collection_info,
@@ -590,12 +626,6 @@ def _env_bool(name: str, default: bool = False) -> bool:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
-
-
-CITATION_RE = re.compile(r"\[(S\d+)\]")
-REFERENCE_HEADING_RE = re.compile(r"\n##\s+(参考来源|Sources|References)\n", re.IGNORECASE)
-
-
 def _runtime_config_dict(
     *,
     runtime_profile: str,
@@ -634,10 +664,7 @@ def _runtime_config_dict(
 
 
 def _split_reference_section(report: str) -> tuple[str, str]:
-    match = REFERENCE_HEADING_RE.search(report or "")
-    if not match:
-        return (report or "").strip(), ""
-    return (report[: match.start()].strip(), report[match.start() :].strip())
+    return split_reference_section(report)
 
 
 def _report_body(report: str) -> str:
@@ -646,7 +673,7 @@ def _report_body(report: str) -> str:
 
 def _extract_report_citations(report: str) -> list[str]:
     body = _report_body(report)
-    found = CITATION_RE.findall(body)
+    found = extract_citation_ids(body)
     return sorted(set(found), key=_source_sort_key)
 
 
@@ -664,8 +691,7 @@ def validate_report_citations_text(report: str, allowed_source_ids: list[str]) -
 
 def strip_illegal_citations(report: str, illegal_citations: list[str], sources: list[dict[str, Any]]) -> str:
     body = _report_body(report)
-    for source_id in illegal_citations:
-        body = re.sub(rf"\s*\[{re.escape(source_id)}\]", "", body)
+    body = remove_citation_ids(body, illegal_citations)
     legal_sources = [source for source in sources if str(source.get("source_id")) not in set(illegal_citations)]
     return CitationFormatter.ensure_reference_section(body, legal_sources)
 
@@ -690,6 +716,8 @@ def save_validation_outputs(
     collection_info: dict[str, Any],
     retriever_info: dict[str, Any],
     citation_validation: dict[str, Any],
+    claim_validation: dict[str, Any],
+    faithfulness_validation: dict[str, Any],
     sample_limit: int = 20,
 ) -> dict[str, Any]:
     validation_dir = ROOT / "outputs" / "validation" / run_id
@@ -730,6 +758,8 @@ def save_validation_outputs(
         "synthesizer_used_source_ids": citation_validation.get("synthesizer_used_source_ids", []),
         "illegal_citations": citation_validation.get("illegal_citations", []),
         "citation_validation_passed": citation_validation.get("citation_validation_passed", False),
+        "claim_validation": claim_validation,
+        "faithfulness_validation": faithfulness_validation,
     }
     retrieval_summary = {
         "retrieval_result_count": len(retrieval_results),
@@ -761,6 +791,9 @@ def save_validation_outputs(
     (validation_dir / "citation_validation.json").write_text(
         json.dumps(citation_validation, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    (validation_dir / "claim_validation.json").write_text(
+        json.dumps(claim_validation, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     (debug_dir / "discarded_samples.json").write_text(
         json.dumps(discarded_samples, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -772,6 +805,7 @@ def save_validation_outputs(
         "sources": str(validation_dir / "sources.json"),
         "retrieval_summary": str(validation_dir / "retrieval_summary.json"),
         "citation_validation": str(validation_dir / "citation_validation.json"),
+        "claim_validation": str(validation_dir / "claim_validation.json"),
         "discarded_samples": str(debug_dir / "discarded_samples.json"),
         "context_packages": context_paths,
     }
